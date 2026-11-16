@@ -1,0 +1,6 @@
+# Офлайн-эмбеддинги: bge-m3 в формате ONNX на CPU, без обращений к API.
+# Полезно для закрытых контуров и когда провайдер недоступен.
+# Модель скачивается скриптом: python scripts/setup_local_embed.py
+onnxruntime>=1.17
+tokenizers>=0.15
+huggingface-hub>=0.23

@@ -1,0 +1,6 @@
+# Telegram через MTProto (Pyrogram).
+# Нужны api_id и api_hash: https://my.telegram.org → API development tools.
+# При первом запуске ингеста Pyrogram спросит телефон и код подтверждения;
+# дальше используется сохранённый файл сессии (sources.telegram.session_dir).
+pyrogram>=2.0
+TgCrypto>=1.2        # ускорение шифрования MTProto (опционально, но заметно быстрее)

@@ -1,0 +1,14 @@
+# Данные и секреты — никогда в git
+.env
+*.env
+!*.env.example
+project.yaml
+kb/data/
+models/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.sqlite
+*.npy
+night_run*.log

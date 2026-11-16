@@ -1,0 +1,233 @@
+"""Эмбеддинги bge-m3: локально на CPU (ONNX) или через корпоративный провайдер.
+
+Режим задаётся `KB_EMBED=auto|local|api` (по умолчанию `auto`: локальная модель,
+если она скачана, иначе API). Локальный режим работает без интернета — это и есть
+страховка на случай недоступности провайдера.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+import numpy as np
+
+from . import config
+
+
+def _post(path: str, payload: dict, timeout: int = 120) -> dict:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        config.API_BASE + path,
+        data=body,
+        headers={"Authorization": f"Bearer {config.api_key()}",
+                 "Content-Type": "application/json"},
+    )
+    last: Exception | None = None
+    attempts = int(os.environ.get("KB_HTTP_RETRIES", "4"))
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:300].decode("utf-8", "replace")
+            # провайдер жив, но перегружен/лимитирует — ждём и пробуем ещё
+            if e.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                time.sleep(2 ** attempt)
+                last = RuntimeError(f"HTTP {e.code}: {detail}")
+                continue
+            raise RuntimeError(f"HTTP {e.code}: {detail}") from e
+        except Exception as e:
+            # сеть мертва (DNS/отказ соединения/таймаут) — повтор не поможет:
+            # выходим сразу, чтобы офлайн-режим не ждал backoff
+            if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError, OSError)):
+                reason = getattr(e, "reason", e)
+                raise RuntimeError(f"провайдер недоступен: {reason}") from e
+            last = e
+            time.sleep(2 ** attempt)
+    raise RuntimeError(f"ответ не получен: {last}")
+
+
+def backend() -> str:
+    """Текущий режим эмбеддингов: 'local' (ONNX на CPU) или 'api' (провайдер)."""
+    mode = (os.environ.get("KB_EMBED") or getattr(config, "EMBED_BACKEND", "auto")).lower()
+    if mode in ("local", "cpu", "onnx"):
+        return "local"
+    if mode in ("api", "remote", "bit"):
+        return "api"
+    try:
+        from . import local_embed
+        return "local" if local_embed.available() else "api"
+    except Exception:
+        return "api"
+
+
+def _embed_local(texts: list[str], batch: int | None = None) -> np.ndarray:
+    from . import local_embed
+    return local_embed.embed(texts, batch=batch)
+
+
+def embed_texts(texts: list[str], batch: int | None = None) -> np.ndarray:
+    """Возвращает матрицу (n, 1024), строки L2-нормированы."""
+    if backend() == "local":
+        try:
+            return _embed_local(texts, batch=batch)
+        except Exception as e:
+            # в auto-режиме падение локальной модели не должно ломать поиск
+            mode = (os.environ.get("KB_EMBED") or getattr(config, "EMBED_BACKEND", "auto")).lower()
+            if mode not in ("auto", ""):
+                raise
+            _STATE["local_failed"] = f"{type(e).__name__}: {e}"
+    batch = batch or config.EMBED_BATCH
+    out: list[list[float]] = []
+    for i in range(0, len(texts), batch):
+        part = [t[:8000] for t in texts[i:i + batch]]
+        try:
+            data = _post("/embeddings", {"model": config.EMBED_MODEL, "input": part})
+        except Exception as e:
+            # провайдер недоступен (нет сети/квота) — досчитываем локальной моделью,
+            # иначе ночной конвейер встанет на массовой индексации
+            try:
+                mat_local = _embed_local(part, batch=batch)
+                out.extend(mat_local.tolist())
+                _STATE["local_failed"] = None
+                continue
+            except Exception as e2:
+                _STATE["local_failed"] = f"{type(e2).__name__}: {e2}"
+                raise RuntimeError(f"эмбеддинги: API ({type(e).__name__}) и локально "
+                                   f"({type(e2).__name__}) недоступны") from e
+        items = sorted(data["data"], key=lambda d: d["index"])
+        out.extend(item["embedding"] for item in items)
+    mat = np.asarray(out, dtype=np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return mat / norms
+
+
+def embed_one(text: str) -> np.ndarray:
+    return embed_texts([text])[0]
+
+
+_STATE: dict = {"local_failed": None}   # причина локального сбоя (для диагностики)
+
+
+def local_status() -> dict:
+    """Состояние локального эмбеддера — для /offline и диагностики."""
+    try:
+        from . import local_embed
+        info = local_embed.info()
+    except Exception as e:
+        info = {"available": False, "error": f"{type(e).__name__}: {e}"}
+    info["backend"] = backend()
+    info["last_local_error"] = _STATE.get("local_failed")
+    return info
+
+
+def status_light() -> dict:
+    """Движок и причина сбоя — БЕЗ инициализации локальной модели (~7 с).
+
+    `local_status()` тянет `local_embed.info()` → `_load()`, то есть грузит ONNX-модель.
+    Для машинного вывода CLI это недопустимо: в режиме `api` такой «диагностический»
+    вызов съедает весь выигрыш по времени. В режиме `auto` фактический движок станет
+    известен только после первого эмбеддинга — здесь отдаётся `auto`.
+    """
+    mode = (os.environ.get("KB_EMBED") or getattr(config, "EMBED_BACKEND", "auto")).lower()
+    if mode in ("local", "cpu", "onnx"):
+        backend_name = "local"
+    elif mode in ("api", "remote", "bit"):
+        backend_name = "api"
+    else:
+        backend_name = "auto"
+    return {"backend": backend_name, "last_local_error": _STATE.get("local_failed")}
+
+
+def _key(text: str) -> str:
+    """Ключ кэша — md5 нормализованного текста, без префикса движка.
+
+    Векторы bge-m3 от API и от локального ONNX лежат в одном пространстве
+    (квантование int8 даёт расхождение в пределах ~2 %, косинус 0.98+), а размерность
+    и L2-нормализация совпадают. Общий кэш избавляет от пересчёта тысяч текстов
+    при переключении backend'а (`EMBED_BACKEND`), которое раньше обнуляло кэш.
+    """
+    import hashlib
+    return hashlib.md5(text.strip().lower().encode("utf-8")).hexdigest()
+
+
+
+def embed_texts_cached(texts: list[str], batch: int | None = None) -> np.ndarray:
+    """Эмбеддинги с кэшем в базе: считается только то, чего ещё нет.
+
+    Экономит не отклик (там доминирует модель), а повторную сборку индекса
+    и работу при недоступности провайдера эмбеддингов.
+    """
+    from . import store
+    if not texts:
+        return np.zeros((0, 1024), dtype=np.float32)
+    con = store.connect()
+    store.init_schema(con)
+    keys = [_key(t) for t in texts]
+    cached = store.get_embeddings(con, list(set(keys)))
+
+    # совместимость с записями под префиксом движка (`local:`/`api:`): пока ключ
+    # содержал движок, кэш разделился на три набора. Читаем все, предпочитая
+    # вектор текущего backend'а, — иначе переключение EMBED_BACKEND считало бы заново
+    # весь корпус (так письма ушли в пересчёт на 4986 чанков).
+    missing = [k for k in set(keys) if k not in cached]
+    if missing:
+        own = backend()
+        for pref in (own, "api" if own == "local" else "local"):
+            q = {f"{pref}:{k}": k for k in missing if k not in cached}
+            if not q:
+                break
+            old = store.get_embeddings(con, list(q))
+            for ak, vec in old.items():
+                cached[q[ak]] = vec
+
+    # отметка использования: по last_used сборщик мусора решает, что удалять
+    store.touch_embeddings(con, list(cached))
+
+    todo, todo_idx = [], []
+    for i, (key, text) in enumerate(zip(keys, texts)):
+        if key not in cached:
+            todo.append(text)
+            todo_idx.append(i)
+
+    fresh: dict[str, np.ndarray] = {}
+    if todo:
+        mat = embed_texts(todo, batch=batch)
+        pairs = []
+        for idx, vec in zip(todo_idx, mat):
+            fresh[keys[idx]] = vec
+            pairs.append((keys[idx], vec))
+        store.put_embeddings(con, pairs)
+    con.close()
+
+    out = np.zeros((len(texts), 1024), dtype=np.float32)
+    for i, key in enumerate(keys):
+        vec = cached.get(key)
+        out[i] = vec if vec is not None else fresh[key]
+    return out
+
+
+def embed_one_cached(text: str) -> np.ndarray:
+    return embed_texts_cached([text])[0]
+
+
+def chat(messages: list[dict], model: str | None = None, max_tokens: int = 4000,
+         temperature: float = 0.2) -> dict:
+    """Вызов chat/completions. Возвращает dict с content, usage, cost."""
+    payload = {
+        "model": model or config.CHAT_MODEL,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    data = _post("/chat/completions", payload, timeout=300)
+    choice = data["choices"][0]["message"]
+    usage = data.get("usage", {})
+    if usage.get("completion_tokens") and usage.get("completion_tokens") >= max_tokens * 0.98:
+        usage["truncated"] = True
+    return {"content": choice.get("content") or "", "usage": usage,
+            "model": data.get("model", payload["model"])}

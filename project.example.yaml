@@ -1,0 +1,201 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# Профиль проекта базы знаний.
+#
+# ЭТО ЕДИНСТВЕННЫЙ ФАЙЛ, который нужно править под свой проект.
+# Скопируйте его в project.yaml (рядом с этим файлом) и заполните значения.
+# Код (kb/*.py) проектной специфики не содержит — всё в этом файле.
+#
+# Где ищется профиль (первое найденное):
+#   1. переменная окружения KB_PROJECT_CONFIG (полный путь к файлу)
+#   2. <KB_HOME>/project.yaml
+#   3. <корень репозитория>/kb/project.yaml
+#
+# СЕКРЕТЫ ЗДЕСЬ НЕ ХРАНЯТСЯ. Указываются только ИМЕНА переменных окружения;
+# значения берутся из окружения, <KB_HOME>/.env или ~/.kb/secrets.env.
+# Шаблон секретов — файл .env.example рядом.
+# ---------------------------------------------------------------------------
+# Проверить, что всё настроено:  python -m kb.cli doctor
+# ===========================================================================
+
+project:
+  key: PROJECT          # короткая метка проекта: ею помечается каждый фрагмент,
+                        # по ней фильтруется выдача по умолчанию («МойПроект»)
+  name: Проект внедрения           # как называть проект в интерфейсе и ответах
+  customer: ООО «Заказчик»         # заказчик (подставляется в промпты)
+  product: 1С:ERP                  # внедряемый продукт
+  default: не определено           # метка для материалов, не опознанных как проектные
+  email_fallback: другое           # метка для писем вне проектов
+
+  # Реестр проектов: по каким признакам материал относится к проекту.
+  # Проверяются по порядку, первое совпадение даёт метку. Ключевые слова —
+  # регулярные выражения (регистр не важен). Домены/пространства/чаты — подстроки.
+  projects:
+    - key: Проект                    # ← должна совпадать с project.key выше
+      keywords: ['название проекта', 'аббревиатура', 'название заказчика']
+      domains: ['customer.ru', 'наш-домен.ru']    # домены почты участников
+      spaces: ['PROJ']                            # пространства Confluence
+      chats: ['Название рабочего чата']           # названия чатов Telegram
+      paths: ['Проектная документация']           # подстроки путей к файлам
+      use_fr_refs: false                          # узнавать проект по кодам требований
+                                                  # (только если заполнена секция 1c)
+
+  # Источники, которые целиком относятся к проекту (опознание по тексту не нужно)
+  source_defaults:
+    meeting: Проект
+    doc: Проект
+
+provider:
+  # ЛЮБОЙ OpenAI-совместимый эндпоинт (chat + embeddings)
+  api_base: https://api.openai.com/v1
+  api_key_env: KB_API_KEY          # имя переменной с ключом
+  api_key_fallback_env: ''         # второе имя на случай смены шлюза
+  api_key_file: ''                 # либо путь к .env с ключом
+
+embeddings:
+  model: text-embedding-3-small    # модель эмбеддингов провайдера
+  dim: 1536                        # размерность вектора ЭТОЙ модели (важно!)
+  backend: api                     # api | local | auto
+                                   # local — ONNX-модель на CPU, без интернета
+  batch: 32                        # сколько текстов за один вызов API
+  local_dir: ''                    # каталог ONNX-модели (для backend: local)
+
+llm:
+  chat_model: gpt-4o-mini          # для разбора/дайджеста (можно дороже)
+  answer_model: gpt-4o-mini        # для ответов на вопросы (быстрее, дешевле)
+  cheap_model: gpt-4o-mini         # черновые задачи
+
+search:
+  rrf_k: 60                # сглаживание рангового объединения (гибридный поиск)
+  top_k: 8                 # сколько фрагментов отдавать по умолчанию
+  cos_threshold: 0.45      # порог косинуса для документов (своя шкала у каждой модели!)
+  cos_threshold_code: 0.35 # мягче, когда в вопросе явный код/номер
+
+runtime:
+  python: ''               # интерпретатор для ингестов (пусто — текущий)
+  mail_python: ''          # отдельный интерпретатор для почты, если exchangelib
+                           # стоит не в основном окружении
+
+# ─── ИСТОЧНИКИ ДАННЫХ ──────────────────────────────────────────────────────
+# Ненужные секции можно удалить целиком: ночной прогон пропустит такие шаги.
+sources:
+
+  # --- Confluence -----------------------------------------------------------
+  confluence:
+    base_url: https://confluence.example.ru   # Cloud: https://xxx.atlassian.net
+    space: PROJ                # ключ пространства; несколько — через spaces: [A, B]
+    space_name: Проект
+    auth: bearer               # bearer (PAT, Server/DC) | basic (Cloud: email + token)
+    token_env: CONFLUENCE_TOKEN
+    email_env: CONFLUENCE_EMAIL     # только для auth: basic
+    rest_prefix: /rest/api          # Cloud: /wiki/rest/api
+    verify_ssl: true                # во внутренних сетях часто false
+    pages_only: true
+    attachments: links_only         # вложения не скачиваем, храним ссылки
+    chunk_chars: 1800
+
+  # --- Почта Exchange (EWS) -------------------------------------------------
+  mail:
+    protocol: ews
+    customer_domains: ['customer.ru']    # домены заказчика
+    internal_domains: ['ourcompany.ru']  # свои
+    folders: [INBOX, SENT]               # можно добавить свои папки по имени
+    since: '2026-01-01'                  # начало периода загрузки
+    timezone: Europe/Moscow
+    strip_quoted_chains: true            # вырезать цитаты предыдущих писем
+    service_senders: [noreply, no-reply, notification, mailer-daemon]
+    service_subjects: [undelivered, 'delivery status']
+    project_markers: [название, продукт]   # чем опознать «письмо про проект»
+    creds_file: ''                        # пусто — учётные данные из .env
+                                          # (EXCHANGE_USER/PASSWORD/SERVER/EMAIL)
+
+  # ── Для почты по IMAP вместо EWS см. docs/04-exchange.md (вариант B) ─────
+
+  # ── Telegram ──────────────────────────────────────────────────────────────
+  telegram:
+    api_id_env: TG_API_ID                # https://my.telegram.org → API development tools
+    api_hash_env: TG_API_HASH
+    session_dir: ''                      # пусто — <data>/tg_session
+    chats:
+      - title: 'Рабочий чат проекта'     # точное название чата в Telegram
+        role: main
+        is_customer: true
+        roster_source: true              # по этому чату определяется состав команды
+      - title: 'Архитекторы'
+        role: team
+      - title: 'Шумный чат не по проекту'
+        role: other
+        include: false                   # известен, но в базу не идёт
+    dm:
+      enabled: true                      # личные переписки участников команды
+      keep_policy: not_noise
+      skip_noise:
+        - 'мемы, картинки без текста, стикеры'
+        - 'поздравления, личные бытовые темы'
+      ack_policy:
+        default: keep
+        mark_as: ack
+
+  # --- Локальные документы (работает без внешних систем) --------------------
+  docs:
+    paths: [docs]                # каталоги/файлы относительно KB_HOME
+    recursive: true
+    chunk_chars: 1200
+    max_chars: 1800
+    extensions: [docx, pdf, md, txt, html]
+
+  # --- Встречи: расшифровки, уже выгруженные на диск ------------------------
+  meetings:
+    room_url: ''
+    chunk_chars: 1400
+    keep_timestamps: true
+    sources: []                  # [{path: transcripts, kind: bitlink_full}]
+
+# ─── ПРЕДМЕТНАЯ ОБЛАСТЬ 1С (опционально) ───────────────────────────────────
+# Нужна, только если хотите карточки требований (ФР/ФТ/ЧТЗ) и состав
+# метаданных конфигурации. Без этих файлов механика поиска работает, коды
+# просто не распознаются.
+1c:
+  extension_label: доработка    # как называть доработки в карточках
+  fr_ref: ''                    # JSON-реестр ФР: [{code, section, desc, crit}]
+  ft_ref: ''                    # JSON-реестр ФТ: [{code, name, dept, desc}]
+  chtz_base: ''                 # реестр ЧТЗ: [{code, fr, objects, ntz_objects}]
+  config_index: ''              # кэш состава метаданных конфигурации
+  std_attrs: ''
+  meta_com: ''
+  erp_xml: ''                   # каталог XML-выгрузки конфигурации (резерв)
+  code_pattern: '\b([А-ЯЁA-Z]{2,4})[.\-]?(\d{2,3}(?:\.\d{1,2})?)\b'
+
+# ─── НОЧНОЙ ПРОГОН ─────────────────────────────────────────────────────────
+# Порядок шагов. Если секции нет — встроенный минимум:
+# Confluence → Telegram → Почта → Документы → Эпизоды → Индекс → Статистика.
+# Подстановки: {python} {mail_python} {home} {today} {since_14d} {since_30d}
+pipeline:
+  steps:
+    - {num: 1, title: Confluence, cmd: ['{python}', '-m', 'kb.ingest_confluence'], requires: confluence}
+    - {num: 2, title: Документы,  cmd: ['{python}', '-m', 'kb.ingest_docs'], requires: docs}
+    - {num: 3, title: Telegram,   cmd: ['{python}', '-m', 'kb.ingest_telegram'], requires: telegram}
+    - {num: 4, title: Почта,      cmd: ['{python}', '-m', 'kb.ingest_mail', '--since', '{since_14d}'], requires: mail, python_key: mail_python}
+    - {num: 5, title: Эпизоды,    cmd: ['{python}', '-m', 'kb.make_episodes']}
+    - {num: 6, title: Индекс,     cmd: ['{python}', '-m', 'kb.cli', 'build']}
+    - {num: 7, title: Статистика, cmd: ['{python}', '-m', 'kb.cli', 'stats']}
+
+# ─── ИМЕНОВАННЫЕ СРЕЗЫ ПОИСКА ──────────────────────────────────────────────
+# Встроенные («почта», «чат», «confluence», «встречи», «весь-корпус») есть
+# всегда. Здесь — свои срезы: `kb search "..." --scope <key>`.
+# Параметры: source (тип корпуса), origin (подстрока), project ('*'|'!МЕТКА'),
+# folder (INBOX|SENT), lemma_like (подстрока по леммам).
+scopes:
+  - key: документы
+    label: 'Документы проекта (docx/pdf)'
+    params: {source: doc}
+    names: [документы, доки, docs]
+  - key: чужие-проекты
+    label: 'Материалы других проектов'
+    params: {project: '!Проект'}
+    names: [другие-проекты, чужие]
+
+chunking:
+  confluence_chars: 1800
+  meetings_chars: 1400
+  min_text_mail: 40
+  min_text_confluence: 80

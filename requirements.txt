@@ -1,0 +1,20 @@
+# Зависимости базы знаний.
+#
+#   pip install -r requirements.txt              # ядро (поиск, индексация, локальные документы)
+#   pip install -r requirements-mail.txt        # почта Exchange (EWS)
+#   pip install -r requirements-telegram.txt    # Telegram (MTProto)
+#   pip install -r requirements-local-embed.txt # офлайн-эмбеддинги (ONNX на CPU)
+#
+# Ставится либо в venv (install.py --venv), либо в текущий интерпретатор (--system).
+
+# --- ядро -------------------------------------------------------------------
+numpy>=1.24
+requests>=2.31
+pyyaml>=6.0
+rich>=13.0                # TUI-чат (kb.tui); без него работает CLI
+openpyxl>=3.1             # Excel-источники
+python-docx>=1.1          # .docx → текст
+pymupdf>=1.24             # .pdf → текст (импортируется как fitz/pymupdf)
+beautifulsoup4>=4.12      # .html → текст
+pymorphy3>=2.0            # лемматизация для полнотекстового индекса
+pymorphy3-dicts-ru>=2.1   # словари к pymorphy3 (нужны обязательно)

@@ -1,0 +1,7 @@
+# Почта через Exchange Web Services (exchangelib).
+# Ставится в тот же интерпретатор, что и ядро, либо в отдельный venv —
+# тогда укажите его в профиле: runtime.mail_python.
+exchangelib>=5.2
+# На Windows для чтения creds.dat, зашифрованного DPAPI (не нужно, если
+# учётные данные заданы переменными окружения):
+pywin32>=306; sys_platform == "win32"
