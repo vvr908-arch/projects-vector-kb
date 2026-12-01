@@ -9,6 +9,9 @@ from pathlib import Path
 from . import config
 
 CODE_RE = re.compile(r"\b([А-ЯЁ]{2,4})[.\-]?(\d{2,3}(?:\.\d{1,2})?)\b")
+# «СКЛ.13.1/13.2/13.3»: префикс 1, первый номер 2, хвост серии 3
+_CODE_SERIES_RE = re.compile(
+    r"\b([А-ЯЁ]{2,4})[.\-]?\d{2,3}(?:\.\d{1,2})?((?:/\d{2,3}(?:\.\d{1,2})?)+)")
 
 EMPTY_REFS: dict = {"fr": {}, "ft": {}, "bp": {}, "fr_count": 0, "ft_count": 0}
 
@@ -89,10 +92,20 @@ def codes_in_text(text: str) -> list[str]:
     Код с точкой — самостоятельный код (ААБ04.1, ПРД173.1), на него пишется отдельная
     документация, а не подпункт базового. Поэтому версия сохраняется в строке, но при
     сопоставлении со справочниками используется и базовый код, и полный.
+
+    Серии через слэш («СКЛ.13.1/13.2/13.3», «ПРВ.09/11») — это несколько разных кодов
+    одного префикса: в ПМИ так перечисляют замечания по нескольким требованиям сразу.
+    Без отдельного прохода находился только первый, и фрагмент выглядел «без кодов».
     """
-    out = set()
-    for m in CODE_RE.finditer((text or "").upper()):
+    up = (text or "").upper()
+    out: set[str] = set()
+    for m in CODE_RE.finditer(up):
         out.add(m.group(1) + m.group(2))
+    for m in _CODE_SERIES_RE.finditer(up):
+        prefix, tail = m.group(1), m.group(2)
+        for num in tail.split("/"):
+            if num.strip():
+                out.add(prefix + num.strip())
     return sorted(out)
 
 

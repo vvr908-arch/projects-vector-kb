@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -17,26 +18,84 @@ from .ingest_chat import build_episodes
 RAW = config.KB_DIR / "raw"
 
 
-def load_telegram(path: Path) -> list[dict]:
-    msgs = []
+def _media_mark(media, name: str) -> str:
+    """Метка вложения для текста эпизода: имя файла важнее типа.
+
+    Telegram отдаёт `media` («document», «photo», …) и `media_name`. Раньше любой
+    файл без подписи превращался в «[изображение]», и имя терялось — по выдаче нельзя
+    было понять, что в чате присылали «ТЗ.xlsx». Теперь на месте вложения стоит
+    «[файл ТЗ.xlsx]», а имя сохраняется ещё и в метаданных эпизода.
+    """
+    low = str(media or "").lower()
+    if not low:
+        return ""
+    if "sticker" in low:
+        return "[стикер]"
+    if "document" in low:
+        return f"[файл {name}]" if name else "[файл]"
+    if "video" in low:
+        return f"[видео {name}]" if name else "[видео]"
+    if "voice" in low:
+        return "[голосовое]"
+    if "audio" in low:
+        return f"[аудио {name}]" if name else "[аудио]"
+    return "[изображение]"
+
+
+def load_telegram(path: Path, names: dict | None = None) -> list[dict]:
+    """Сообщения чата. `names` — общий индекс author_id → имя по всем чатам:
+    пересланное сообщение часто приходит из другого чата, и без индекса автор
+    остаётся безымянным числом."""
+    raw: list[dict] = []
     with path.open(encoding="utf-8") as f:
         for line in f:
             try:
-                r = json.loads(line)
+                raw.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
-            try:
-                dt = datetime.fromisoformat(r["date"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            text = (r.get("text") or "").strip()
-            media = r.get("media")
-            if not text and media:
-                text = "[стикер]" if media == "sticker" else "[изображение]"
-            msgs.append({"id": r.get("message_id"), "date": dt,
-                         "author": r.get("author") or "", "author_id": r.get("author_id"),
-                         "text": text, "media": media,
-                         "kind": _kind(text, media)})
+    # индексы нужны для контекста: ответ ссылается на сообщение, пересылка — на автора
+    by_id = {str(r.get("message_id")): r for r in raw if r.get("message_id")}
+    name_by_uid = {str(r.get("author_id")): (r.get("author") or "")
+                   for r in raw if r.get("author_id") and r.get("author")}
+    if names:
+        for uid, name in names.items():
+            if name and not name_by_uid.get(str(uid)):
+                name_by_uid[str(uid)] = name
+    msgs = []
+    for r in raw:
+        try:
+            dt = datetime.fromisoformat(r["date"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        text = (r.get("text") or "").strip()
+        media = r.get("media")
+        name = (r.get("media_name") or "").strip()
+        mark = _media_mark(media, name)
+        if mark:
+            # вложение не выбрасываем: на его месте остаётся метка с именем файла,
+            # иначе из диалога пропадает факт «здесь прислали X.xlsx»
+            text = f"{mark} {text}".strip() if text else mark
+        reply_to = str(r.get("reply_to") or "").strip()
+        reply_author = reply_text = ""
+        if reply_to and reply_to.lower() != "none":
+            src = by_id.get(reply_to)
+            if src is not None:
+                reply_author = (src.get("author") or "")
+                reply_text = (src.get("text") or "").strip()[:400]
+            elif not reply_to.isdigit():
+                reply_text = reply_to[:400]          # экспорт положил сам текст цитаты
+        fwd_from = str(r.get("forward_from") or "").strip()
+        forward_author = ""
+        if fwd_from and fwd_from.lower() != "none":
+            forward_author = name_by_uid.get(fwd_from) or (r.get("forward_from_name") or "")
+            if not forward_author:
+                forward_author = f"id {fwd_from}"
+        msgs.append({"id": r.get("message_id"), "date": dt,
+                     "author": r.get("author") or "", "author_id": r.get("author_id"),
+                     "text": text, "media": media, "media_name": name,
+                     "reply_author": reply_author, "reply_text": reply_text,
+                     "forward_author": forward_author,
+                     "kind": _kind(text, media)})
     msgs.sort(key=lambda x: x["date"])
     return msgs
 
@@ -62,12 +121,25 @@ def load_meetings(path: Path) -> list[dict]:
                 title += f", {r['duration']}"
             if r.get("start"):
                 title += f", {r['start']}"
+            origin = {"bitlink": "БИТ.Линк", "modeling_demo": "Демонстрация моделирования",
+                      "qa": "Q&A по сквозному примеру"}.get(r.get("source"), "Встреча")
+            # шапка в тексте: транскрипт идёт без спикеров и без даты, поэтому без неё
+            # фрагмент не отвечает, какая это встреча и когда она была
+            head = [origin]
+            if r.get("date"):
+                head.append(str(r["date"]))
+            if r.get("duration"):
+                head.append(str(r["duration"]))
+            if r.get("participants"):
+                head.append(str(r["participants"]))
+            text = f"[{' · '.join(head)}]\n{text}"
             rows.append({
                 "doc_id": r.get("meeting_id") or path.stem,
                 "doc_title": title,
                 "chunk_no": r.get("chunk_no"),
                 "date_from": r.get("date"),
                 "date_to": r.get("date"),
+                "date_source": r.get("date_source"),
                 "from_msg": r.get("start"),
                 "to_msg": r.get("end"),
                 "author": r.get("participants"),
@@ -149,10 +221,21 @@ def _load_mail_ids() -> dict[str, str]:
         return {}
 
 
+def _customer_domains() -> tuple[str, ...]:
+    """Домены заказчика из профиля (`sources.mail.customer_domains`), как в ingest_mail.
+
+    Раньше здесь стояла глобальная `_CUSTOMER_DOMAINS`, которую при переносе проектных
+    значений в профиль удалили, а обращение оставили: `NameError` валил ВЕСЬ шаг эпизодов,
+    и `episodes_all.json` молча не обновлялся (ночная сборка работала по файлу от 15.11).
+    """
+    conf = project_config.get("sources.mail") or {}
+    return tuple(str(d).lower() for d in (conf.get("customer_domains") or ()) if d)
+
+
 def _is_customer(sender: str) -> bool:
     """Письмо от заказчика: домен отправителя из профиля (sources.mail.customer_domains)."""
     s = (sender or "").lower()
-    return any(d and d in s for d in _CUSTOMER_DOMAINS)
+    return any(d in s for d in _customer_domains())
 
 
 def load_mail(path: Path) -> list[dict]:
@@ -222,8 +305,258 @@ def load_mail(path: Path) -> list[dict]:
     return items
 
 
+_DATE_RX = (
+    (re.compile(r"^\s*(\d{1,2})[._](\d{2})[._](\d{4})(?!\d)"), "dmy"),
+    (re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})(?!\d)"), "ymd"),
+    (re.compile(r"^\s*(\d{1,2})[._](\d{2})[._](\d{2})(?!\d)"), "dmy2"),
+)
+
+
+def date_from_title(title: str) -> str | None:
+    """Дата из заголовка страницы: «01.04.2026 Сбор требований…» → 2026-04-01."""
+    t = (title or "").strip()
+    for rx, kind in _DATE_RX:
+        m = rx.match(t)
+        if not m:
+            continue
+        try:
+            if kind == "ymd":
+                year, month, day = (int(x) for x in m.groups())
+            else:
+                day, month, year = (int(x) for x in m.groups())
+                if kind == "dmy2":
+                    year += 2000
+            return datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _ancestor_titles(row: dict) -> list[str]:
+    """Цепочка предков страницы: строки (старый формат) или {id,title} (новый)."""
+    out = []
+    for a in row.get("ancestors") or []:
+        title = a.get("title") if isinstance(a, dict) else a
+        title = str(title or "").strip()
+        if title:
+            out.append(title)
+    return out
+
+
+# колонки-номера не несут смысла в тексте фрагмента — их место в конце перечня значений
+_NUM_COL_RX = re.compile(r"^\s*(№|n|no|п/п|номер|#)\s*\.?\s*$", re.I)
+# колонка «Дата», где вместо числа стоит только время: дата задана строкой блока выше
+_TIME_RX = re.compile(r"^\s*\d{1,2}:\d{2}(\s*(и|,|;)\s*\d{1,2}:\d{2})*\s*$")
+
+
+def _table_plan(cfg: dict, tables: list[dict], text_len: int = 0) -> list[dict] | None:
+    """Решение «большая таблица»: какие таблицы резать построчно (реестр) или None.
+
+    Реестр отличается от документа ДЛИНОЙ таблицы, а не оформлением: 254 записи
+    «Дата | Тема | Протокол» — реестр, а ЧТЗ-страница с 20 строками — документ, где
+    таблица держит структуру разделов, и построчная резка её ломает. Порог по строкам
+    (`min_rows`, по умолчанию 40) на этом корпусе отделяет одно от другого: реестров
+    с ≥40 строк 15, самая большая ЧТЗ-страница — 38 строк.
+    """
+    if not tables or cfg.get("enabled", True) is False:
+        return None
+    min_rows = int(cfg.get("min_rows", 40))
+    min_cols = int(cfg.get("min_cols", 2))
+    min_share = float(cfg.get("min_share", 0.5))
+    big = [t for t in tables
+           if len(t.get("rows") or []) >= min_rows
+           and max((len(r) for r in t.get("rows") or []), default=0) >= min_cols]
+    if not big:
+        return None
+    total_rows = sum(len(t.get("rows") or []) for t in big)
+    if total_rows < min_rows:
+        return None
+    table_chars = sum(len(" · ".join(cell for cell in row))
+                      for t in big for row in t.get("rows") or [])
+    if text_len and table_chars < min_share * text_len:
+        return None
+    return big
+
+
+def _row_line(row: list[str], header: list[str], links: dict, link_texts: dict,
+              row_no: int) -> tuple[str, dict[str, str], list[dict], str, str]:
+    """Строка реестра → текст фрагмента, ссылки, подписи, ключ строки и дата.
+
+    Текст подписан заголовками колонок («Дата: … · Тема встречи: … · Видео: …»):
+    так фрагмент читается как строка таблицы, и по нему ищется «протокол 88»
+    или «внешняя встреча». Пустая ячейка со ссылкой остаётся в тексте как «ссылка»,
+    но её адрес и подпись уходят в `meta.links` — иначе видео и транскрибации
+    терялись бы вместе с пустым текстом ячейки.
+    """
+    values: list[tuple[str, str]] = []
+    urls: dict[str, str] = {}
+    picked: list[dict] = []
+    for i, cell in enumerate(row):
+        value = (cell or "").strip()
+        name = (header[i] if i < len(header) else "").strip() or f"колонка {i + 1}"
+        raw_urls = links.get(f"{row_no}:{i}") or []
+        raw_texts = link_texts.get(f"{row_no}:{i}") or []
+        if isinstance(raw_urls, str):          # старый формат выгрузки: строка, не список
+            raw_urls, raw_texts = [raw_urls], [""]
+        for n, url in enumerate(raw_urls):
+            if not url:
+                continue
+            caption = (raw_texts[n] if n < len(raw_texts) else "") or value
+            picked.append({"url": url,
+                           "text": (f"{name}: {caption}" if caption else name)[:200]})
+        if raw_urls:
+            urls[name] = raw_urls[0]
+        if not value and not raw_urls:
+            continue
+        values.append((name, value or "ссылка"))
+    # служебный номер строки — в конец: он не должен становиться началом эмбеддинга
+    plain = [(n, v) for n, v in values if not _NUM_COL_RX.match(n)]
+    numbers = [(n, v) for n, v in values if _NUM_COL_RX.match(n)]
+    text = " · ".join(f"{n}: {v}" for n, v in plain + numbers)
+    key = " — ".join(v for _n, v in plain[:2])[:120]
+    date = ""
+    for name, value in values:
+        if "дат" in name.lower():
+            date = date_from_title(value) or ""
+            if date:
+                break
+    if not date:
+        # колонки «Дата» может не быть вовсе (вторая таблица реестра), а дата лежит
+        # в первом значении строки или в заголовке темы — берём её оттуда
+        for _name, value in values:
+            date = date_from_title(value) or ""
+            if date:
+                break
+    return text, urls, picked, key, date
+
+
+def _table_episodes(rec: dict, plan: list[dict], *, space_key: str, space_name: str,
+                    section_path: list[str], text_outside: str,
+                    chunk_chars: int) -> list[dict]:
+    """Реестр → по одному фрагменту на строку (1 строка = 1 чанк).
+
+    Источник — ОТДЕЛЬНЫЙ на страницу (`confluence:<SPACE>:<page_id>`): у такой страницы
+    своя единица поиска (запись реестра), и в дереве это отдельный корпус, как и просили.
+    `doc_id` остаётся page_id, `chunk_no` — сквозной номер фрагмента, `row` — номер строки.
+    """
+    page_id = str(rec.get("page_id"))
+    title = (rec.get("title") or "страница Confluence").strip()
+    source = f"confluence:{space_key}:{page_id}"
+    origin = f"Confluence · {space_name} · {title} (таблица)"
+    updated = rec.get("updated")
+    out: list[dict] = []
+    no = 0
+
+    def mk(text: str, *, chunk_no: int, row: int | None, table: int | None,
+           header: list[str], urls: dict[str, str], date: str, key: str,
+           links: list[dict] | None = None) -> dict:
+        doc_title = (f"{title} / {key}"[:180] if key
+                     else f"{title} / вводный текст" if row is None
+                     else f"{title} / строка {row}")
+        head = " · ".join([*section_path, title]) if section_path else title
+        if key:
+            head = f"{head} · {key}"
+        elif row is not None:
+            head = f"{head} · строка {row}"
+        return {
+            "doc_id": page_id,
+            "doc_title": doc_title,
+            "date_from": date or None,
+            "date_to": date or None,
+            "date_source": "table" if date else None,
+            "updated": updated,
+            "from_msg": None,
+            "to_msg": None,
+            "author": rec.get("author"),
+            "participants": [rec["author"]] if rec.get("author") else [],
+            "text": f"[{head}]\n{text}",
+            "chunk_no": chunk_no,
+            "fr_codes": ",".join(metadata.codes_in_text(text)),
+            "ft_codes": "",
+            "bp_code": None,
+            "bp_name": None,
+            "fr_title": None,
+            "messages": 1,
+            "acks": 0,
+            "images": 0,
+            "has_task": False,
+            "source": source,
+            "origin": origin,
+            "url": next(iter(urls.values()), None) or rec.get("url"),
+            "space": space_key,
+            "space_name": space_name,
+            "page_id": page_id,
+            "page_title": title,
+            "section": section_path[0] if section_path else "",
+            "section_path": section_path,
+            "sections": " / ".join(section_path),
+            "depth": len(section_path),
+            "mode": "table",
+            "table": table,
+            "row": row,
+            "header": header,
+            "urls": urls or None,
+            # гиперссылки строки: «Видео: файл.mp4», «Транскрибация: Ссылка» —
+            # в карточке фрагмента это переход к записи/протоколу
+            "links": links or None,
+        }
+
+    # вводный текст страницы (всё, что вне таблиц) — отдельными фрагментами в начале:
+    # там обычно лежат пояснения и ссылка на диск с видео, и терять это нельзя
+    outside = (text_outside or "").strip()
+    if len(outside) >= 80:
+        pieces = [outside[i:i + chunk_chars] for i in range(0, len(outside), chunk_chars)]
+        for i, piece in enumerate(pieces):
+            out.append(mk(piece, chunk_no=no, row=None, table=None, header=[], urls={},
+                          date="", key=""))
+            no += 1
+
+    for tbl in plan:
+        header = [str(h or "").strip() for h in (tbl.get("header") or [])]
+        links = tbl.get("links") or {}
+        link_texts = tbl.get("link_texts") or {}
+        date_col = next((i for i, h in enumerate(header) if "дат" in h.lower()), None)
+        # индексы строк в links считались по НЕПУСТЫМ строкам — идут ровно в этом порядке
+        last_date = ""
+        for r_i, row in enumerate(tbl.get("rows") or []):
+            text, urls, picked, key, date = _row_line(row, header, links, link_texts, r_i)
+            if len(text) < 8:
+                continue
+            # в реестре встреча за день разбита на строки, и дата стоит только у первой:
+            # в остальных в колонке «Дата» лежит ВРЕМЯ начала. Без наследования такие
+            # встречи выпадают из отбора по дате и в дереве висят без числа.
+            if not date and last_date and date_col is not None:
+                value = (row[date_col] if date_col < len(row) else "").strip()
+                if _TIME_RX.match(value):
+                    date = last_date
+                    text = text.replace(f"Дата: {value}", f"Дата: {last_date} {value}", 1)
+            if date:
+                last_date = date
+            out.append(mk(text, chunk_no=no, row=r_i + 1, table=tbl.get("index"),
+                          header=header, urls=urls, date=date, key=key, links=picked))
+            no += 1
+    return out
+
+
 def load_confluence(path: Path, chunk_chars: int = 1800) -> list[dict]:
-    """Страницы Confluence: режем на фрагменты, сохраняем ссылку на страницу."""
+    """Страницы Confluence: пространство → разделы → страница → фрагменты.
+
+    Иерархия берётся из дерева страниц (`ancestors`), а не склеивается в заголовок:
+    источник — пространство (`confluence:<KEY>`), `section` — раздел верхнего уровня
+    под корнем пространства, `section_path` — полная цепочка разделов. Раньше
+    `doc_title` собирался из двух последних предков, поэтому у глубоких страниц
+    («Проект ERP / 3 этап / Реестр ТЗ / Отменено») корень и раздел терялись.
+
+    Дата: для страниц разделов из `sources.confluence.date_from_title_sections`
+    (по умолчанию «Видео Встреч») она берётся из ЗАГОЛОВКА («01.04.2026 Обсуждение…»),
+    потому что `version.when` — дата последней правки, а не дата встречи: страница
+    встречи 17.04.2025 правилась в июне 2026 и датировалась 2026-06-15.
+    """
+    conf = project_config.source("confluence") or {}
+    title_sections = {str(s).strip().lower()
+                      for s in (conf.get("date_from_title_sections") or ["Видео Встреч"])
+                      if str(s).strip()}
+    table_cfg = conf.get("table_pages") if isinstance(conf.get("table_pages"), dict) else {}
     rows = []
     with path.open(encoding="utf-8") as f:
         for line in f:
@@ -237,23 +570,65 @@ def load_confluence(path: Path, chunk_chars: int = 1800) -> list[dict]:
             text = (r.get("text") or "").strip()
             if len(text) < 80:
                 continue
+            space_key = str(r.get("space") or "confluence").strip()
+            space_name = str(r.get("space_name") or conf.get("space_name")
+                             or space_key).strip()
             title = (r.get("title") or "страница Confluence").strip()
-            ancestors = r.get("ancestors") or []
-            if ancestors:
-                title = " / ".join([str(a.get("title") or a) if isinstance(a, dict) else str(a)
-                                    for a in ancestors[-2:]] + [title])
+            section_path = _ancestor_titles(r)
+            # первый предок — корневая страница пространства, она же пространство:
+            # как раздел не считается (иначе у всех страниц «раздел = имя проекта»)
+            if section_path and section_path[0].strip().lower() == space_name.lower():
+                section_path = section_path[1:]
+            section = section_path[0] if section_path else ""
+
+            updated = r.get("updated")
+            date, date_source = updated, "version"
+            if title_sections & {p.strip().lower() for p in section_path}:
+                from_title = date_from_title(title)
+                if from_title:
+                    date, date_source = from_title, "title"
+
+            doc_title = " / ".join(section_path + [title])[:180]
+            plan = _table_plan(table_cfg, r.get("tables") or [], len(text))
+            if plan:
+                # реестр: одна запись = один фрагмент, отдельный источник на страницу
+                rows.extend(_table_episodes(
+                    r, plan, space_key=space_key, space_name=space_name,
+                    section_path=section_path,
+                    text_outside=str(r.get("text_outside") or ""),
+                    chunk_chars=chunk_chars))
+                continue
+            # страница-список (таблица без прозы: «Концепция по НСИ», «Участники проекта»):
+            # `plain` склеивает ячейки в кашу и теряет файлы строки, поэтому текст
+            # собирается по строкам с именами колонок, а вложения — в ссылки
+            extra_links: list[dict] | None = None
+            tabs = r.get("tables") or []
+            if tabs and len(str(r.get("text_outside") or "").strip()) < 200:
+                from . import ingest_confluence as _conf
+                ttext, tlinks = _conf.tables_to_text(tabs, r.get("attachments") or [],
+                                                     chunk_chars)
+                if len(ttext) >= max(80, len(text) // 2):
+                    text, extra_links = ttext, (tlinks or None)
             pieces = [text[i:i + chunk_chars] for i in range(0, len(text), chunk_chars)]
             for i, piece in enumerate(pieces):
+                # Заголовок страницы — в тексте КАЖДОГО фрагмента: без него эмбеддер не
+                # понимает, о чём кусок («29.01.2026_Вопросы к ЧТЗ» живёт только в doc_title),
+                # и поиск по названию страницы находил соседние встречи вместо нужной.
+                head = (f"{doc_title} (часть {i + 1} из {len(pieces)})"
+                        if len(pieces) > 1 else doc_title)
+                body = f"{head}\n{piece}" if head else piece
                 rows.append({
                     "doc_id": str(r.get("page_id")),
-                    "doc_title": title[:180],
-                    "date_from": r.get("updated"),
-                    "date_to": r.get("updated"),
+                    "doc_title": doc_title,
+                    "date_from": date,
+                    "date_to": date,
+                    "date_source": date_source,
+                    "updated": updated,
                     "from_msg": None,
                     "to_msg": None,
                     "author": r.get("author"),
                     "participants": [r["author"]] if r.get("author") else [],
-                    "text": piece,
+                    "text": body,
                     "chunk_no": i,
                     "fr_codes": ",".join(metadata.codes_in_text(piece)),
                     "ft_codes": "",
@@ -264,9 +639,19 @@ def load_confluence(path: Path, chunk_chars: int = 1800) -> list[dict]:
                     "acks": 0,
                     "images": 0,
                     "has_task": False,
-                    "source": "confluence",
-                    "origin": "Confluence",
+                    "source": f"confluence:{space_key}",
+                    "origin": f"Confluence · {space_name}",
                     "url": r.get("url"),
+                    "space": space_key,
+                    "space_name": space_name,
+                    "page_id": str(r.get("page_id")),
+                    "page_title": title,
+                    "section": section,
+                    "section_path": section_path,
+                    "sections": " / ".join(section_path),
+                    "depth": len(section_path),
+                    # вложения страницы-списка: «Файл: Виды номенклатуры.xlsx»
+                    "links": extra_links,
                 })
     return rows
 

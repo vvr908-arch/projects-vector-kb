@@ -135,17 +135,27 @@ def file_fragments(path: Path, max_chars: int = MAX_CHARS) -> list[dict]:
                 sheet_label = f"{sheet.title}, шаг №{step}" if step else sheet.title
                 if step_code:
                     sheet_label += f" ({step_code})"
-                title = f"{doc_base} / {sheet_label}"
-                if label:
-                    title += f" — {label}"
+                # Заголовок документа — файл и лист, без номера строки: иначе у каждой
+                # строки «Реестра замечаний» свой title, и дерево показывало 574
+                # «документа» по одному фрагменту вместо одного ПМИ.
+                title = f"{doc_base} / {sheet.title}"
+                section = sheet_label + (f" — {label}" if label else "")
                 head = f"ПМИ {project_config.project_name()}, {sheet_label}."
                 if label:
                     head += f" {label}."
                 text = f"{head}\n{text}"
                 fr_codes, ft_codes, chtz = codes_from_chtz(values.get("ЧТЗ", ""))
+                if not (fr_codes or ft_codes or chtz):
+                    # у листа «Реестр замечаний» колонки ЧТЗ нет вовсе: коды стоят в
+                    # тексте замечания («№203 (ПМИ) — СКЛ.13.1/13.2/13.3»), и раньше
+                    # они терялись — фрагмент попадал в базу без единого кода
+                    found = metadata.codes_in_text(text)
+                    if found:
+                        fr_codes = ",".join(found)
                 out.append({
                     "doc_id": doc_id,
                     "doc_title": title[:180],
+                    "section": section[:300],
                     "text": text,
                     # chunk_no — номер строки листа, а не «№ шага»: в ПМИ у одного номера
                     # бывают подшаги (140 → СКЛ.01.05 и СКЛ.01.05.1), и dedup терял второй

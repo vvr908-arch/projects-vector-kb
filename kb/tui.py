@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -30,6 +31,8 @@ from kb import (code_objects, config, config_meta, dialog_context, doc_attrs,  #
 from kb import abbrev  # noqa: E402
 from kb.aliases import apply_alias  # noqa: E402
 
+import threading
+
 con_out = Console()
 HISTORY: list[dict] = []
 OFFLINE = True           # старт в режиме «только поиск»: модель вызывает /анализ, а не каждый вопрос
@@ -40,6 +43,13 @@ SCOPE: dict | None = None   # срез поиска (/scope чтз): None — в
 LAST_HITS: list[dict] = []
 LAST_GROUPS: list[dict] = []
 LAST_QUERY = ""
+
+# Следующая порция выдачи готовится ФОНОМ, пока пользователь читает текущие 6: выдача
+# остаётся узкой, но дочитать её до конца можно в один шаг (/дальше), без перезапроса.
+NEXT_HITS: list[dict] = []
+NEXT_QUERY = ""
+NEXT_THREAD: threading.Thread | None = None
+NEXT_LOCK = threading.Lock()
 CHUNK_PAGE = 6000        # символов на один экран /c: больше — режется на страницы с продолжением
 
 HELP = """[bold]Команды[/bold]
@@ -61,7 +71,13 @@ HELP = """[bold]Команды[/bold]
   [cyan]/c SN[/cyan]        полный текст всех фрагментов источника SN из ответа
   [cyan]/шире [X][/cyan]    перезапрос последнего вопроса с запасом (X по умолчанию 15):
                 показывает фрагменты, которых в выдаче не было
+  [cyan]/дальше[/cyan]      следующая порция той же выдачи: считается в фоне, пока читаешь
+                текущую; источники первой порции во вторую не повторяются
   [cyan]/id N[/cyan]        открыть чанк по абсолютному id из базы (не по номеру в выдаче)
+  [cyan]/open N|КОД[/cyan]  открыть исходный документ фрагмента (Word/Excel/PDF) или ЧТЗ по коду;
+                в просмотре чанка — клавиша [cyan]О[/cyan]
+  [cyan]/чанки КОД[/cyan]   все слои ЧТЗ: сводная карточка, кэш метаданных, разделы
+                текста (id + число фрагментов), переписка (синоним: /chunks)
   [cyan]/чанк[/cyan]        то же, что /c (синоним: /chunk, /текст)
   [cyan]/offline[/cyan]     режим «только поиск» (стоит по умолчанию)
   [cyan]/page[/cyan]        выдача по одному фрагменту: Enter — дальше, [cyan]f[/cyan] — полный текст,
@@ -417,33 +433,118 @@ def show_chunk(arg: str) -> None:
                    cont_cmd=f"/c {num}", offset=offset)
     if not offset:
         _print_hit_link(h)
+        if num == len(LAST_HITS) and NEXT_QUERY == LAST_QUERY:
+            with NEXT_LOCK:
+                ready = len(NEXT_HITS)
+            con_out.print(Text(f"это последний фрагмент выдачи · /дальше — "
+                               f"{ready or K} следующих, из других источников", style="dim"))
 
 
-def _browse_chunks(start: dict, con, *, title: str | None = None) -> None:
-    """Читать чанки подряд стрелками ←/→ по абсолютному id (после `/id N`).
+def _show_chtz_card(code: str) -> None:
+    """Сводная карточка доработки ЧТЗ целиком (та же запись «База ЧТЗ», что и в /чанки)."""
+    if not code:
+        con_out.print(Text("у фрагмента нет кода ЧТЗ", style="yellow"))
+        return
+    ov = fr_card.chtz_overview(code)
+    card = ov.get("card")
+    if not card:
+        con_out.print(Text(f"карточки доработки по ЧТЗ {code} нет в базе", style="yellow"))
+        return
+    con_out.print(Panel(Text((card.get("text") or "").strip(), overflow="fold"),
+                        border_style="blue", title_align="left",
+                        title=f"Карточка ЧТЗ {ov.get('code') or code} · id {card['id']}"))
+    doc_path = _source_file({"source": "project", "chtz": code})
+    hint = f"/id {card['id']} — открыть в просмотре · /чанки {code} — все слои"
+    if doc_path:
+        hint += f" · [О] {os.path.basename(doc_path)}"
+    con_out.print(Text("  " + hint, style="dim"))
 
-    Большие документы (отчёт об обследовании — 1240 чанков) иначе приходится читать,
-    вводя каждый номер руками: `/id`, Enter, `/id`, Enter … Здесь ←/→ листают id−1/id+1,
-    Enter — следующую страницу текста текущего чанка, [К] — раздел целиком.
+
+def browse_chtz(code: str) -> None:
+    """Просмотр всех слоёв ЧТЗ с горячими клавишами: карточка → объекты → разделы → обсуждения.
+
+    Используется командой `/чанки КОД` и клавишей [Ч] из просмотра фрагмента.
+    """
+    ov = fr_card.chtz_overview(code)
+    code_shown = ov.get("code") or code
+    ids = ([ov["card"]["id"]] if ov.get("card") else [])
+    ids += [o["id"] for o in ov.get("objects") or []]
+    ids += [t["id"] for t in ov.get("text") or []]
+    ids += [d["id"] for d in ov.get("discussions") or []]
+    if not ids:
+        con_out.print(Text(f"по «{code}» слоёв не нашлось: нет карточки, текста и обсуждений",
+                           style="yellow"))
+        return
+    con = store.connect()
+    try:
+        found = store.get_chunks(con, ids)
+        seq = [found[i] for i in ids if i in found]
+        if not seq:
+            con_out.print(Text(f"фрагменты ЧТЗ {code_shown} не читаются из базы", style="yellow"))
+            return
+        con_out.print(Text(
+            f"ЧТЗ {code_shown}: {len(seq)} фрагментов — карточка доработки, объекты, "
+            f"разделы текста, обсуждения · [←][→] листать · [О] документ · [Й] выход",
+            style="dim"))
+        _browse_chunks(seq[0], con, title=f"ЧТЗ {code_shown}", sequence=seq)
+    finally:
+        con.close()
+
+
+def _browse_chunks(start: dict, con, *, title: str | None = None,
+                   sequence: list[dict] | None = None) -> None:
+    """Читать чанки подряд стрелками ←/→.
+
+    По умолчанию листаются id−1/id+1 базы (после `/id N`), а если передан `sequence`
+    (список фрагментов: карточка ЧТЗ → объекты → разделы → обсуждения) — стрелки идут
+    по этому списку. Так `/чанки МВА06` открывает готовый просмотр с теми же клавишами,
+    что выдача: Enter — дальше, Ф — полный текст, К — раздел, О — документ.
     """
     row = dict(start)
     off = 0
-    hints = ("[←][→] чанк ±1 по id · [Enter] дальше по тексту · [Ф] весь чанк · "
-             "[К] раздел целиком · [Й] выход")
+    pos = 0
+    if sequence:
+        for i, item in enumerate(sequence):
+            if item.get("id") == row.get("id"):
+                pos = i
+                break
+    hints = ("[←][→] раздел · [Enter] дальше по тексту · [Ф] весь чанк · "
+             "[К] раздел целиком · [О] документ Word/Excel · [Й] выход"
+             if sequence else
+             "[←][→] чанк ±1 по id · [Enter] дальше по тексту · [Ф] весь чанк · "
+             "[К] раздел целиком · [О] документ Word/Excel · [Й] выход")
     while True:
         text = (row.get("text") or "").strip()
-        head = title or (f"Чанк id {row.get('id')} · чанк #{row.get('chunk_no')}"
-                         + (f" · стр. {row.get('page')}" if row.get("page") else ""))
+        if sequence:
+            head = (f"{title or 'Просмотр'} · {pos + 1}/{len(sequence)} · "
+                    f"id {row.get('id')} · {(row.get('doc_title') or '')[:60]}")
+        else:
+            head = title or (f"Чанк id {row.get('id')} · чанк #{row.get('chunk_no')}"
+                             + (f" · стр. {row.get('page')}" if row.get("page") else ""))
         _render_blocks([(_chunk_label(row), text)], title=head,
                        cont_cmd="(Enter)", offset=off)
         if off == 0:
             _print_hit_link(row)
-        con_out.print(Text(hints, style="dim"))
+        extra = ""
+        if not sequence:
+            if row.get("chtz"):
+                extra = " · [Ч] чанки ЧТЗ · [Л] карточка ЧТЗ"
+            if row.get("source") == "project":
+                extra = " · [Ч] чанки ЧТЗ"
+        con_out.print(Text(hints + extra, style="dim"))
         key = _read_key()
         if key in ("q", "a"):
             return
         if key in (">", "<"):
             step = 1 if key == ">" else -1
+            if sequence:
+                nxt = pos + step
+                if not 0 <= nxt < len(sequence):
+                    con_out.print(Text("край списка — [Й] выход", style="dim"))
+                    continue
+                pos = nxt
+                row, off = dict(sequence[pos]), 0
+                continue
             sib = _sibling_chunk(con, row, step)
             if sib is None:
                 con_out.print(Text("дальше чанков нет — это край базы", style="yellow"))
@@ -460,6 +561,28 @@ def _browse_chunks(start: dict, con, *, title: str | None = None) -> None:
         if key == "f":
             con_out.print(Panel(Text(text, overflow="fold"), border_style="cyan",
                                 title=head, title_align="left"))
+            off = 0
+            continue
+        if key in ("o", "щ"):
+            # O в русской раскладке — «щ»: открыть исходный документ в Word/Excel,
+            # а не читать размеченный текст чанка
+            path = _source_file(row)
+            if path:
+                _open_path(path)
+            else:
+                con_out.print(Text("локального файла у фрагмента нет (письмо, чат, встреча) — "
+                                   "ссылка на источник под фрагментом", style="yellow"))
+            off = 0
+            continue
+        if key in ("x", "ч") and not sequence:
+            # Ч: все слои ЧТЗ — карточка, объекты, разделы, обсуждения
+            browse_chtz(row.get("chtz") or "")
+            off = 0
+            continue
+        if key in ("k", "л") and not sequence:
+            # K (в русской раскладке «л»): сводная карточка доработки этого ЧТЗ.
+            # К в русской раскладке — это R, она уже занята «раздел целиком».
+            _show_chtz_card(row.get("chtz") or "")
             off = 0
             continue
         if key == "r":
@@ -521,6 +644,8 @@ def set_scope(arg: str) -> None:
     # прошлая выдача сделана под другим срезом: /c N иначе показал бы чужой фрагмент
     LAST_HITS = []
     LAST_GROUPS = []
+    # и подготовленная порция тоже относится к прежнему срезу — её нельзя досчитывать
+    _reset_next()
     if scope:
         con_out.print(Text(f"срез: {scopes.label(scope)} — искать буду только здесь "
                            f"(выдача для /c сброшена)", style="green"))
@@ -701,32 +826,45 @@ def _print_hit(h: dict, idx: int, total: int, con) -> None:
             con_out.print(link, no_wrap=True, overflow="ellipsis")
 
 
-def _page_hits(hits: list[dict], con) -> None:
+def _page_hits(hits: list[dict], con, start: int = 0) -> None:
     """Постраничный показ выдачи: дальше — Enter, полный текст — Ф, соседние — ←/→, раздел — К.
 
     Шесть фрагментов сразу не влезают в экран, и первый приходится искать скроллом вверх.
     Здесь фрагменты идут сверху вниз по мере чтения, клавиши читаются без Enter и без
-    переключения раскладки.
+    переключения раскладки. `start` — сколько фрагментов уже было в выдаче: вторая
+    порция (/дальше) нумеруется и открывается теми же номерами, что /c.
     """
-    total = len(hits)
+    total = start + len(hits)
     i = 0
     shown = False
     cursor: dict | None = None      # текущий чанк при листании стрелками (id ± 1 от него)
     hints = ("[Enter] дальше · [Ф] полный текст · [←][→] чанк ±1 по id · [К] раздел целиком · "
              "[В] всё · [Й] стоп")
-    while i < total:
+    # идём по длине ПЕРЕДАННОГО списка: total — сквозной номер в ленте (со смещением start),
+    # по нему цикл выходил за границы страницы (IndexError на /дальше)
+    while i < len(hits):
         if not shown:
-            _print_hit(hits[i], i + 1, total, con)
+            _print_hit(hits[i], start + i + 1, total, con)
             shown = True
             cursor = None
-        con_out.print(Text(hints, style="dim"))
+        cur = hits[i]
+        extra = ""
+        if cur.get("chtz"):
+            extra = " · [Ч] чанки ЧТЗ · [Л] карточка ЧТЗ"
+        con_out.print(Text(hints + extra, style="dim"))
         key = _read_key()
         if key == "q":
-            con_out.print(Text(f"остановлено на {i + 1} из {total} — полный текст: /c {i + 1}",
-                               style="dim"))
+            con_out.print(Text(f"остановлено на {start + i + 1} из {total} — полный текст: "
+                               f"/c {start + i + 1}", style="dim"))
             return
+        if key in ("x", "ч"):
+            browse_chtz(cur.get("chtz") or "")
+            continue
+        if key in ("k", "л"):
+            _show_chtz_card(cur.get("chtz") or "")
+            continue
         if key == "f":
-            show_chunk(str(i + 1))       # полный текст; фрагмент заново не печатаем
+            show_chunk(str(start + i + 1))   # полный текст; фрагмент заново не печатаем
             continue
         if key == "r":
             _show_section_for(hits[i], con)
@@ -746,9 +884,9 @@ def _page_hits(hits: list[dict], con) -> None:
                                               f"чанк #{row.get('chunk_no')}")
             continue
         if key == "a":
-            for j in range(i + 1, total):
+            for j in range(i + 1, len(hits)):
                 con_out.print(Rule(style="dim"))
-                _print_hit(hits[j], j + 1, total, con)
+                _print_hit(hits[j], start + j + 1, total, con)
             break
         i += 1
         shown = False
@@ -845,8 +983,19 @@ def plain_search(question: str, k: int = K) -> None:
     finally:
         if con is not None:
             con.close()
-    con_out.print(Text(f"полный текст фрагмента: /c 1 … /c {len(hits)} · "
-                       f"разбор моделью: /анализ · /page — показ по одному", style="dim"))
+    note = (f"полный текст фрагмента: /c 1 … /c {len(hits)} · "
+            f"разбор моделью: /анализ · /page — показ по одному")
+    chtz_codes = list(dict.fromkeys(h.get("chtz") for h in hits if h.get("chtz")))
+    if chtz_codes:
+        # в выдаче один фрагмент на ЧТЗ, но у ЧТЗ десятки разделов: остальные —
+        # не «не нашлись», а не влезли в k; их видно через /чанки
+        note += " · разделы ЧТЗ: " + " · ".join(f"/чанки {c}" for c in chtz_codes[:4])
+    if len(hits) >= k:
+        # следующие k считаются в фоне, пока читаются эти; источники первой порции
+        # во вторую не повторяются
+        note += f" · /дальше — следующие {k} (готовятся в фоне) · /шире {min(50, k * 3)} — глубже"
+    con_out.print(Text(note, style="dim"))
+    _prepare_next(question, k)
 
 
 TUI_ALIASES = {          # только для TUI: в боте эти команды не зарегистрированы
@@ -907,6 +1056,193 @@ def show_wider(arg: str) -> None:
         if con is not None:
             con.close()
     con_out.print(Text(f"добавлены в /c: номера {start + 1}…{len(LAST_HITS)}", style="dim"))
+
+
+def _reset_next() -> None:
+    """Сбросить подготовленную порцию: она относилась к прежнему запросу или срезу."""
+    global NEXT_HITS, NEXT_QUERY
+    with NEXT_LOCK:
+        NEXT_HITS = []
+        NEXT_QUERY = ""
+
+
+def _shown_docs(hits: list[dict]) -> set[tuple]:
+    """Источники, уже представленные в выдаче: (source, doc_id).
+
+    Второй блок не должен повторять то же письмо/страницу/ЧТЗ, что и первый: иначе
+    «дальше» превращается в продолжение тех же цепочек вместо новых источников.
+    """
+    return {(h.get("source"), h.get("doc_id")) for h in hits if h.get("doc_id")}
+
+
+def _prepare_next(question: str, k: int) -> None:
+    """Готовит следующую порцию выдачи в фоне, пока пользователь читает текущую."""
+    global NEXT_HITS, NEXT_QUERY, NEXT_THREAD
+    params = scopes.params(SCOPE)
+    shown_ids = {h.get("id") for h in LAST_HITS}
+    shown_docs = _shown_docs(LAST_HITS)
+    with NEXT_LOCK:
+        NEXT_QUERY = question
+        NEXT_HITS = []
+
+    def work() -> None:
+        global NEXT_HITS
+        try:
+            wide = search.hybrid(question, k=max(k * 4, 24), **params)
+        except Exception:
+            return
+        fresh = [h for h in wide
+                 if h.get("id") not in shown_ids
+                 and (h.get("source"), h.get("doc_id")) not in shown_docs]
+        with NEXT_LOCK:
+            if NEXT_QUERY == question:
+                NEXT_HITS = fresh[:k]
+
+    thread = threading.Thread(target=work, daemon=True, name="kb-next")
+    NEXT_THREAD = thread
+    thread.start()
+
+
+def show_next() -> None:
+    """`/дальше` — следующая страница той же выдачи, в том же формате, что топ-k.
+
+    Лента одна: нумерация продолжается (7…12), заголовок фрагмента тот же, открытие —
+    тем же `/c N`. Источники первой страницы во вторую не попадают (фильтр по
+    `(source, doc_id)`, а не только по id).
+    """
+    global LAST_HITS, NEXT_HITS
+    if not LAST_QUERY:
+        con_out.print(Text("нет последнего запроса: сначала задайте вопрос или /find",
+                           style="yellow"))
+        return
+    if NEXT_THREAD is not None and NEXT_THREAD.is_alive():
+        con_out.print(Text("досчитываю следующую страницу…", style="dim"))
+        NEXT_THREAD.join(timeout=8)
+    with NEXT_LOCK:
+        block = list(NEXT_HITS)
+        NEXT_HITS = []
+    if not block:
+        con_out.print(Text("следующая страница пуста: новых источников выше порога нет — "
+                           "/шире 18 попробует глубже", style="yellow"))
+        return
+    start = len(LAST_HITS)
+    LAST_HITS.extend(block)                 # /c N работает и для следующих страниц
+    total = len(LAST_HITS)
+    con_out.print(Rule(f"страница {1 + start // max(1, len(block))} · фрагменты "
+                       f"{start + 1}–{total} · запрос: {LAST_QUERY[:50]}", style="dim"))
+    con = None
+    try:
+        con = store.connect()
+    except Exception as e:      # ссылки не критичны: выдача должна показаться и без них
+        con_out.print(Text(f"⚠ ссылки на источники недоступны: {type(e).__name__}: {e}",
+                           style="yellow"))
+    try:
+        if con_out.is_terminal and PAGED:
+            _page_hits(block, con, start=start)
+        else:
+            for i, h in enumerate(block, start + 1):
+                if i > start + 1:
+                    con_out.print(Rule(style="dim"))
+                _print_hit(h, i, total, con)
+    finally:
+        if con is not None:
+            con.close()
+    note = f"полный текст: /c {start + 1} … /c {total} · /дальше — следующие {len(block)}"
+    chtz_codes = list(dict.fromkeys(h.get("chtz") for h in block if h.get("chtz")))
+    if chtz_codes:
+        note += " · разделы ЧТЗ: " + " · ".join(f"/чанки {c}" for c in chtz_codes[:3])
+    con_out.print(Text(note, style="dim"))
+    _prepare_next(LAST_QUERY, len(block))
+
+
+def _source_file(hit: dict) -> str:
+    """Локальный исходный файл фрагмента (docx/xlsx/pdf), если он есть на диске.
+
+    Нужен, чтобы из TUI открыть сам документ: размеченный текст фрагмента удобен для
+    поиска цитаты, но читать требования/таблицы лучше в исходном Word/Excel.
+    """
+    src = (hit.get("source") or "").lower()
+    doc_id = hit.get("doc_id") or ""
+    try:
+        meta = json.loads(hit.get("meta_json") or "{}")
+    except ValueError:
+        meta = {}
+    base = config.BASE
+    cands = []
+    if src == "chtz":
+        cands.append(base / "ЧТЗ_docx" / doc_id)
+    elif src == "modeling":
+        for ext in (".pdf", ".docx", ".xlsx"):
+            cands.append(base / "modeling_reports" / f"{doc_id}{ext}")
+    elif src in ("xlsx", "pmi", "doc"):
+        raw = str(meta.get("file") or meta.get("path") or doc_id)
+        if raw:
+            cands.append(Path(raw) if os.path.isabs(raw) else base / raw)
+    elif src == "project":
+        code = (hit.get("chtz") or "").strip().upper()
+        if code:
+            cands.extend(sorted((base / "ЧТЗ_docx").glob(f"*{code}*")))
+    for path in cands:
+        try:
+            if path.exists() and path.is_file():
+                return str(path)
+        except OSError:
+            continue
+    return ""
+
+
+def _open_path(path: str) -> None:
+    """Открыть файл программой по умолчанию (Word, Excel, просмотрщик PDF)."""
+    try:
+        os.startfile(path)          # noqa: S606 — Windows-специфично, это и нужно
+        con_out.print(Text(f"открываю: {os.path.basename(path)}", style="dim"))
+    except Exception as e:
+        con_out.print(Text(f"не удалось открыть {path}: {type(e).__name__}: {e}", style="red"))
+
+
+def open_source(arg: str) -> None:
+    """`/open [N|КОД]` — открыть исходный документ фрагмента или ЧТЗ.
+
+    `N` — номер фрагмента в последней выдаче (или абсолютный id, если больше выдачи),
+    `КОД` — код ЧТЗ (МВА06): откроется docx самого ЧТЗ.
+    """
+    arg = (arg or "").strip()
+    if not arg:
+        con_out.print(Text("укажи номер фрагмента или код ЧТЗ: /open 3 · /open МВА06 · "
+                           "в просмотре чанка — клавиша [О]", style="yellow"))
+        return
+    if arg.isdigit():
+        num = int(arg)
+        hit = LAST_HITS[num - 1] if LAST_HITS and 1 <= num <= len(LAST_HITS) else None
+        if hit is None:
+            con = None
+            try:
+                con = store.connect()
+                row = con.execute("SELECT * FROM chunks WHERE id=?", (num,)).fetchone()
+                hit = dict(row) if row else None
+            except Exception as e:
+                con_out.print(Text(f"не читается фрагмент {num}: {type(e).__name__}: {e}",
+                                   style="red"))
+            finally:
+                if con is not None:
+                    con.close()
+        if hit is None:
+            con_out.print(Text(f"фрагмента {num} нет ни в выдаче, ни в базе", style="yellow"))
+            return
+        path = _source_file(hit)
+        if path:
+            _open_path(path)
+        else:
+            con_out.print(Text("у фрагмента нет локального файла: письмо, чат или встреча "
+                               "живут только в источнике (ссылка под фрагментом)", style="yellow"))
+        return
+    code = fr_card.norm_code(arg)
+    if code:
+        for path in sorted((config.BASE / "ЧТЗ_docx").glob(f"*{code}*")):
+            _open_path(str(path))
+            return
+    con_out.print(Text(f"документ по «{arg}» не найден: ищу файлы в ЧТЗ_docx по коду ЧТЗ",
+                       style="yellow"))
 
 
 def _origin_text(origin: str, chtz: str = "") -> Text:
@@ -1184,6 +1520,39 @@ def handle_command(line: str) -> bool:
     if low == "/id" or low.startswith("/id "):
         show_chunk_by_id(line.split(maxsplit=1)[1].strip() if " " in line else "")
         return True
+    if low.startswith(("/дальше", "/ещё", "/еще", "/next", "/следующие")):
+        show_next()
+        return True
+    if low.startswith(("/open", "/о", "/док", "/документ")):
+        word = line.split(maxsplit=1)
+        open_source(word[1].strip() if len(word) > 1 else "")
+        return True
+    if low.startswith(("/чанки", "/chunks", "/чтзчанки", "/слои")):
+        # режим «всё по одному ЧТЗ»: сводная карточка доработки, кэш метаданных,
+        # текст ЧТЗ по разделам и обсуждения — каждым слоем можно открыть через /id N
+        rest = line.split(maxsplit=1)[1].strip() if " " in line else ""
+        codes = fr_card.codes_in(rest) or ([fr_card.norm_code(rest)] if rest else [])
+        if not codes:
+            con_out.print(Text("укажите код ЧТЗ или ФР: /чанки МВА06 · /чанки СКЛ03",
+                               style="yellow"))
+            return True
+        for code in codes[:3]:
+            if con_out.is_terminal:
+                # сразу интерактивный просмотр (листание, [О] документ, [Ч]/[Л]), без «напиши /open»
+                browse_chtz(code)
+                continue
+            ov = fr_card.chtz_overview(code)
+            code_shown = ov.get("code") or code
+            body = fr_card.format_overview(ov)
+            con_out.print(Panel(Text(body, overflow="fold"), border_style="blue",
+                                title=f"Слои ЧТЗ {code_shown}", title_align="left"))
+            if ov.get("url"):
+                print_links([(f"ЧТЗ {code_shown}", ov["url"])])
+            doc_path = _source_file({"source": "project", "chtz": code_shown})
+            if doc_path:
+                con_out.print(Text(f"документ: {os.path.basename(doc_path)} · "
+                                   f"/open {code_shown} — открыть в Word", style="dim"))
+        return True
     if low.startswith("/fr"):
         rest = line[3:].strip()
         codes = fr_card.codes_in(rest) or ([fr_card.norm_code(rest)] if rest else [])
@@ -1208,6 +1577,16 @@ def handle_command(line: str) -> bool:
             con_out.print(Panel(Text(body, overflow="fold"),
                                 border_style="magenta", title=f"Карточка {code}", title_align="left"))
             print_links(urls)
+            card_id = card.get("chtz_card_id")
+            chtz_code = (card.get("chtz") or {}).get("code") or ""
+            hint = []
+            if card_id:
+                hint.append(f"/id {card_id} — состав доработки (карточка ЧТЗ)")
+            if chtz_code:
+                hint.append(f"/чанки {chtz_code} — все слои ЧТЗ: карточка, объекты, текст, обсуждения")
+                hint.append(f"/open {chtz_code} — открыть документ ЧТЗ в Word")
+            if hint:
+                con_out.print(Text("  " + " · ".join(hint), style="dim"))
         return True
     if low.startswith("/where") or low.startswith("/attr"):
         rest = line.split(maxsplit=1)[1].strip() if " " in line else ""

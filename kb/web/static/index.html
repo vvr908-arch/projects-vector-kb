@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>База знаний проекта</title>
+<link rel="stylesheet" href="/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23E5006E'/%3E%3C/svg%3E">
+</head>
+<body data-mode="frags">
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand"><span class="mark"></span><b>БИТ<i>.</i>БАЗА</b></div>
+    <span class="sep">/</span>
+    <div class="projSel">
+      <span>проект</span>
+      <select id="proj" title="Проект: фильтр поиска и дерева"></select>
+    </div>
+    <div class="grow"></div>
+    <span class="pill" id="pill"><span class="dot"></span><span id="pillText">загрузка…</span></span>
+    <button class="btn ghost icon" id="theme" title="Светлая / тёмная тема">◐</button>
+    <button class="btn" id="refresh" title="Перечитать агрегаты и прогреть модель">Обновить</button>
+    <button class="btn primary" id="addSrc" title="Добавление источника — следующий драфт">+ Источник</button>
+  </header>
+
+  <div class="split">
+
+    <section class="pane pane-chat">
+      <div class="pane-head">
+        <h1>Поиск</h1>
+        <div class="seg" id="modeSeg">
+          <button class="on" data-mode="frags">Фрагменты</button>
+          <button data-mode="ask">Синтез</button>
+        </div>
+        <button class="btn tiny ghost toggle" id="fullToggle" role="switch" aria-checked="false"
+                title="Показывать фрагменты целиком, без обрезки (запоминается)">целиком</button>
+        <span class="hint" id="modeHint">BM25 + bge-m3, без модели</span>
+        <div class="grow"></div>
+        <span class="mini" id="srcCountAll">—</span>
+      </div>
+
+      <div class="filters">
+        <div class="chips" id="chips">
+          <span class="chip all" id="chipAll" title="Включить / выключить все источники">
+            <span class="sw" style="background:currentColor"></span>ВСЁ
+          </span>
+        </div>
+        <div class="row">
+          <select class="sel" id="kSel" title="Сколько фрагментов показать">
+            <option value="5">5 фрагментов</option>
+            <option value="10">10 фрагментов</option>
+            <option value="20">20 фрагментов</option>
+          </select>
+          <span class="dates" id="dates" title="Отбор по дате фрагмента. У 615 фрагментов даты нет — они в период не попадут">
+            <span class="mini">с</span>
+            <input type="date" class="dinput" id="dFrom" aria-label="дата с">
+            <span class="mini">по</span>
+            <input type="date" class="dinput" id="dTo" aria-label="дата по">
+            <button class="dclear" id="dClear" title="Сбросить период">×</button>
+          </span>
+          <span class="grow"></span>
+          <span class="mini" id="scopeInfo">—</span>
+        </div>
+        <div class="row">
+          <button class="btn tiny ghost toggle" id="attToggle" role="switch" aria-checked="false"
+                  title="Только фрагменты с вложениями: письма с файлами, листы Excel с картинками (запоминается)">с вложениями</button>
+          <select class="sel" id="chatSel" hidden title="Чат Telegram: по умолчанию все чаты"></select>
+          <select class="sel" id="secSel" hidden
+                  title="Раздел Confluence: по умолчанию все разделы; подразделы включаются вместе с разделом"></select>
+          <!-- Единый фильтр по подчинённым: чаты Telegram, разделы и страницы-реестры
+               Confluence, файлы источников. Мультивыбор в поповере с чекбоксами. -->
+          <span class="subwrap">
+            <button class="btn tiny ghost" id="subBtn" aria-haspopup="dialog" aria-expanded="false"
+                    title="Фильтр по подчинённым: чаты Telegram, разделы и реестры Confluence — можно выбрать несколько">
+              <span class="ico">☑</span> <span id="subLabel">все разделы и чаты</span>
+            </button>
+            <div class="popover hidden" id="subPop" role="dialog" aria-label="Подчинённые источники">
+              <div class="pop-head">
+                <input class="inp" id="subQ" placeholder="найти чат, раздел, реестр…" autocomplete="off">
+                <button class="btn tiny ghost" id="subClear" title="Снять выбор">снять</button>
+                <button class="pop-close" id="subClose" title="Закрыть (Esc)" aria-label="Закрыть">✕</button>
+              </div>
+              <div class="pop-list" id="subList"><div class="loading">читаю подразделы…</div></div>
+              <div class="pop-foot">
+                <span id="subCount">ничего не выбрано</span>
+                <button class="btn tiny" id="subApply">готово</button>
+              </div>
+            </div>
+          </span>
+          <input class="inp" id="authorInp" list="authorList" placeholder="участник / отправитель"
+                 autocomplete="off" title="Фильтр по автору сообщения: имя из списка или часть имени">
+          <select class="sel" id="roleSel"
+                  title="Кого искать по имени: «автор реплик» — только свои сообщения; «участник» — фрагменты, где вы есть в разговоре (включая чужие реплики)">
+            <option value="">любой</option>
+            <option value="author">автор реплик</option>
+            <option value="member">участник</option>
+          </select>
+          <datalist id="authorList"></datalist>
+        </div>
+      </div>
+
+      <div class="thread" id="thread">
+        <div class="empty" id="empty">
+          <div class="empty-t">Спросите базу проекта</div>
+          <div class="empty-s">Гибридный поиск: BM25 по леммам + векторы bge-m3, с кодами ЧТЗ, ФР и ФТ.
+            Режим «Фрагменты» отвечает без модели, «Синтез» — связным текстом с цитатами.</div>
+          <div class="asks" id="asks"></div>
+        </div>
+      </div>
+
+      <div class="composer">
+        <div class="inputwrap">
+          <textarea id="q" placeholder="Найти фрагменты по базе: код ФР, объект, формулировка…"></textarea>
+          <button class="send" id="send" title="Найти">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          </button>
+        </div>
+        <div class="under">
+          <span><kbd>Enter</kbd> найти · <kbd>Shift</kbd>+<kbd>Enter</kbd> перенос · <kbd>/fr</kbd> карточка требования</span>
+          <span id="composerMode">модель не вызывается</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="pane pane-tree" id="treePane">
+      <div class="resizer" id="resizer" title="Потянуть — изменить ширину · двойной клик — сброс"></div>
+
+      <div class="rail" id="rail">
+        <button data-expand="" title="Развернуть панель">«</button>
+        <div class="sep2"></div>
+        <button data-expand="tree" title="Дерево">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4v16M5 8h6M5 14h6"/><rect x="13" y="5" width="7" height="5" rx="1"/><rect x="13" y="12" width="7" height="5" rx="1"/></svg>
+        </button>
+        <button data-expand="sources" title="Источники">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></svg>
+        </button>
+        <button data-expand="jobs" title="Задания">◷</button>
+      </div>
+
+      <div class="pane-inner">
+        <div class="tabs" id="tabs">
+          <button class="tab on" data-tab="tree">Дерево</button>
+          <button class="tab" data-tab="browse">Лента</button>
+          <button class="tab" data-tab="sources">Источники</button>
+          <button class="tab" data-tab="jobs">Задания</button>
+          <div class="grow"></div>
+          <button class="btn ghost icon" id="closeNodes" title="Свернуть все ветви">⇤</button>
+          <button class="btn ghost icon" id="collapseBtn" title="Свернуть панель (Alt+D)">»</button>
+        </div>
+
+        <div class="tree-tools" id="treeTools">
+          <div class="searchbox">
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <input id="treeQ" placeholder="Фильтр: ПРД, ШЛГ, ПМИ…">
+          </div>
+        </div>
+
+        <div class="body">
+          <div class="scroll tree" id="tab-tree"></div>
+          <div class="scroll" id="tab-browse" style="display:none">
+            <div class="bfilters" id="bFilters">
+              <input id="bQ" placeholder="текст во фрагменте" title="Отбор по тексту: только фрагменты, содержащие эту строку">
+              <div class="brow2">
+                <select id="bSort">
+                  <option value="date">по дате</option>
+                  <option value="chars">по размеру</option>
+                  <option value="source">по источнику</option>
+                  <option value="title">по документу</option>
+                </select>
+                <button class="btn tiny" id="bDir" title="направление сортировки">↑</button>
+                <button class="btn tiny on" id="bApply">показать</button>
+              </div>
+              <div class="hint" id="bStat"></div>
+              <div class="hint">отбор — источниками, датами, автором и вложениями в левой панели</div>
+            </div>
+            <div class="browselist" id="bList"></div>
+            <button class="btn tiny bmore" id="bMore" style="display:none">ещё</button>
+          </div>
+          <div class="scroll" id="tab-sources" style="display:none"></div>
+          <div class="scroll" id="tab-jobs" style="display:none">
+            <div class="jobs" id="jobs">
+              <div class="empty-s" style="padding:10px">Фоновых заданий нет. Ингест и сборка появятся в следующем драфте.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dresizer hidden" id="dResizer" title="Потянуть — изменить высоту просмотра фрагмента"></div>
+
+        <div class="detail hidden" id="detail">
+          <div class="dhead">
+            <span class="tag" id="dTag">—</span>
+            <span class="ttl" id="dTitle">фрагмент</span>
+            <span class="mini" id="dSub"></span>
+            <span class="dnav">
+              <button class="navbtn" id="dPrev" title="предыдущий фрагмент (Alt+←)">‹</button>
+              <span class="navpos" id="dPos">—</span>
+              <button class="navbtn" id="dNext" title="следующий фрагмент (Alt+→)">›</button>
+            </span>
+            <span class="x"></span>
+            <button class="btn ghost icon" id="dClose" title="Закрыть">✕</button>
+          </div>
+          <div class="dbody scroll">
+            <div class="dsec" id="dSec" style="display:none"></div>
+            <div class="speakers" id="dSpeakers" style="display:none"></div>
+            <details class="meta">
+              <summary>Метаданные фрагмента <span class="mini">(источник, id, коды, вложения)</span></summary>
+              <dl class="kv" id="dKv"></dl>
+            </details>
+            <div class="dlabel">Текст фрагмента</div>
+            <div class="chunktext" id="dText"></div>
+            <div class="dacts">
+              <button class="btn tiny" id="dCopy">Скопировать цитату</button>
+              <a class="btn tiny" id="dSource" target="_blank" rel="noopener" style="display:none">Источник ↗</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -20,8 +20,16 @@ def _filters(args) -> dict:
            "fr": getattr(args, "fr", None), "origin": getattr(args, "origin", None),
            "author": getattr(args, "author", None), "doc_id": getattr(args, "doc", None),
            "folder": getattr(args, "folder", None), "project": getattr(args, "project", None),
-           "date_from": getattr(args, "since", None), "date_to": getattr(args, "until", None)}
-    return {key: value for key, value in raw.items() if value}
+           "date_from": getattr(args, "since", None), "date_to": getattr(args, "until", None),
+           # Confluence: пространство и раздел — уровни дерева источника
+           "space": getattr(args, "space", None), "section": getattr(args, "section", None)}
+    out = {key: value for key, value in raw.items() if value}
+    # вложения — измерение `attach` в chunk_codes: «только с файлом» / «только без файла»
+    if getattr(args, "with_attachments", False):
+        out["has_attachments"] = True
+    elif getattr(args, "without_attachments", False):
+        out["has_attachments"] = False
+    return out
 
 
 def _scope(args) -> dict | None:
@@ -315,6 +323,14 @@ def _hit_payload(hit: dict, n: int, con=None) -> dict:
             url = links.url_for(con, hit)
         except Exception:
             url = None
+    # имя отправителя письма лежит в meta_json (sender_name), а author у письма — адрес:
+    # без этого поля по JSON нельзя понять, кто написал, и фильтр --author проверялся
+    # по адресу, а не по имени
+    meta: dict = {}
+    try:
+        meta = json.loads(hit.get("meta_json") or "{}")
+    except (TypeError, ValueError):
+        meta = {}
     return {
         "n": n,
         "id": hit.get("id"),
@@ -322,6 +338,8 @@ def _hit_payload(hit: dict, n: int, con=None) -> dict:
         "rrf": hit.get("score"),
         "label": search.describe(hit),
         "title": hit.get("doc_title") or hit.get("doc_id"),
+        "has_attachments": bool(hit.get("attachments")),
+        "attachments": hit.get("attachments") or [],
         "source": hit.get("source"),
         "origin": hit.get("origin"),
         "chtz": hit.get("chtz"),
@@ -330,6 +348,11 @@ def _hit_payload(hit: dict, n: int, con=None) -> dict:
         "fr": hit.get("fr_codes"),
         "fr_title": hit.get("fr_title"),
         "author": hit.get("author"),
+        "sender": meta.get("sender_name") or "",
+        "to": meta.get("to") or [],
+        "cc": meta.get("cc") or [],
+        "participants": meta.get("participants") or [],
+        "sent_at": (str(meta.get("date_from") or "")[:19].replace("T", " ")) or "",
         "chunk_no": hit.get("chunk_no"),
         "page": hit.get("page"),
         "chars": hit.get("chars"),
@@ -528,9 +551,9 @@ def _add_search_args(p, batch: bool) -> None:
     _proj = config.DEFAULT_PROJECT or "проект"
     p.add_argument("--project", help=f"метка проекта: {_proj} (по умолч.), "
                                     f"'!{_proj}' — всё кроме, '*' — все")
-    p.add_argument("--source", choices=["chtz", "modeling", "doc", "chat", "confluence",
-                                        "meeting", "email", "email_thread", "pmi",
-                                        "project", "xlsx"])
+    p.add_argument("--source", help="корпус: chtz, modeling, doc, chat, meeting, email, "
+                                    "email_thread, pmi, project, xlsx, confluence "
+                                    "(или confluence:<ПРОСТРАНСТВО>, confluence*)")
     p.add_argument("--chtz", help="код ЧТЗ, напр. КГЭ04")
     p.add_argument("--bp", help="код или название бизнес-процесса, напр. ПРД или Продаж")
     p.add_argument("--ft", help="код ФТ, напр. ПРД01")
@@ -539,6 +562,12 @@ def _add_search_args(p, batch: bool) -> None:
     p.add_argument("--author", help="автор сообщения (для чатов)")
     p.add_argument("--doc", help="id документа внутри корпуса (doc_id)")
     p.add_argument("--folder", help="направление письма: INBOX | SENT")
+    p.add_argument("--space", help="пространство Confluence (ключ), напр. NTZTempoERP")
+    p.add_argument("--section", help="раздел Confluence верхнего уровня, напр. «Видео Встреч»")
+    p.add_argument("--with-attachments", action="store_true",
+                   help="только фрагменты с вложением (письма с файлами)")
+    p.add_argument("--without-attachments", action="store_true",
+                   help="только фрагменты без вложений")
     p.add_argument("--since", type=_iso_date, metavar="ГГГГ-ММ-ДД",
                    help="нижняя граница даты документа/сообщения (включительно)")
     p.add_argument("--until", type=_iso_date, metavar="ГГГГ-ММ-ДД",
@@ -557,6 +586,14 @@ def _add_search_args(p, batch: bool) -> None:
                        help="в батче повторять текст фрагментов из предыдущих запросов")
         p.add_argument("--no-prewarm", action="store_true",
                        help="не считать эмбеддинги всего батча одним вызовом (для замеров)")
+
+
+def cmd_check(args) -> None:
+    """`kb check` — инварианты базы: сборка, векторы, FTS, метки проекта, карточки."""
+    from . import health
+    rc = health.main(["--json"] if getattr(args, "json", False) else [])
+    if rc:
+        raise SystemExit(rc)
 
 
 def cmd_doctor(args) -> None:
@@ -710,6 +747,10 @@ def main(argv=None) -> int:
     dr = sub.add_parser("doctor", help="проверка установки: профиль, данные, индекс, провайдер")
     dr.add_argument("--net", action="store_true", help="проверить доступность провайдера по сети")
     dr.set_defaults(func=cmd_doctor)
+    hc = sub.add_parser("check", aliases=["health"],
+                        help="диагностика базы: инварианты сборки, векторы, FTS, метки проекта, карточки")
+    hc.add_argument("--json", action="store_true", help="отчёт в JSON (для скриптов и ночного прогона)")
+    hc.set_defaults(func=cmd_check)
     st_p = sub.add_parser("stats", help="покрытие и метаданные сборки")
     st_p.add_argument("--json", action="store_true")
     st_p.set_defaults(func=cmd_stats)
@@ -785,10 +826,9 @@ def main(argv=None) -> int:
     if getattr(args, "embed", None):
         # backend() читает переменную при каждом вызове — ставим до первого поиска
         os.environ["KB_EMBED"] = args.embed
-    elif hasattr(args, "embed") and not os.environ.get("KB_EMBED"):
-        # CLI — инструмент агента: провайдер быстрее прогрева локальной ONNX-модели.
-        # Явный KB_EMBED в окружении сильнее этого дефолта, --embed сильнее обоих.
-        os.environ["KB_EMBED"] = "api"
+    # Без --embed движок берётся из профиля: обычная работа — backend: auto
+    # (локальная ONNX, при её недоступности API). Сборка переключается сама
+    # через embeddings.build_backend в kb.build; форсить api здесь не нужно.
     args.func(args)
     return 0
 

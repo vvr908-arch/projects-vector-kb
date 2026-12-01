@@ -14,7 +14,7 @@ from datetime import datetime
 
 import numpy as np
 
-from . import abbrev, config, embed, metadata, project_config, store, textutil
+from . import abbrev, config, exclusions, embed, metadata, people, project_config, store, textutil
 
 
 def norm_word(value: str) -> str:
@@ -22,19 +22,111 @@ def norm_word(value: str) -> str:
     return textutil.lemmatize(value or "").strip().lower()
 
 
+def _source_clause(source) -> tuple[str, list]:
+    """SQL-предикат по источникам: `confluence*` — все пространства Confluence.
+
+    Корпус Confluence разбит на `confluence:<SPACE>` (пространство = источник), поэтому
+    срез «Confluence» не может сравниваться с одной строкой: он должен ловить любое
+    пространство. Звёздочка в конце значения = префикс.
+    """
+    values = [s for s in (source if isinstance(source, (list, tuple, set)) else [source]) if s]
+    if not values:
+        return "", []
+    parts, params = [], []
+    exact = [str(v) for v in values if not str(v).endswith("*")]
+    prefixes = [str(v)[:-1] for v in values if str(v).endswith("*")]
+    if exact:
+        parts.append("source IN (" + ",".join("?" * len(exact)) + ")")
+        params += exact
+        if any(str(v) == "email" for v in exact):
+            # «Почта» = письма И резюме их цепочек: цепочка не отдельный корпус, а уровень
+            # иерархии почты (см. service._mail_docs). Без этого срез «почта» отсекал
+            # резюме цепочек, и найденный разговор выглядел половинчатым.
+            parts.append("source = ?")
+            params.append("email_thread")
+        # иерархия источников: `confluence` → все `confluence:*`, `confluence:NTZTempoERP`
+        # → пространство И его под-источники (страницы-реестры `confluence:NTZ:pageid`).
+        # Без этого срез/чип пространства не находил чанки вынесенных реестров.
+        for value in exact:
+            parts.append("source LIKE ? ESCAPE '\\'")
+            params.append(value.replace("\\", "\\\\").replace("%", "\\%")
+                          .replace("_", "\\_") + ":%")
+    for pref in prefixes:
+        parts.append("source LIKE ? ESCAPE '\\'")
+        params.append(pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+    return "(" + " OR ".join(parts) + ")", params
+
+
+def _under_clause(under) -> tuple[str, list]:
+    """Предикат «подчинённые источники»: чаты Telegram и разделы/реестры Confluence.
+
+    Токены: `chat:<doc_id>` (чат по doc_id), `section:<путь>` (раздел Confluence, включает
+    вложенные), `doc:<doc_id>` (страница-реестр). Несколько токенов объединяются по ИЛИ —
+    это единый фильтр вместо отдельных «все чаты» и «все разделы».
+    """
+    items = [u for u in (under if isinstance(under, (list, tuple, set)) else [under]) if u]
+    parts, ps = [], []
+    for item in items:
+        kind, _, value = str(item).partition(":")
+        value = value.strip()
+        if not value:
+            continue
+        if kind in ("chat", "file"):
+            # чат Telegram и файл реестрового источника адресуются doc_id
+            parts.append("doc_id = ?")
+            ps.append(value)
+        elif kind == "doc":
+            parts.append("json_extract(meta_json,'$.page_id') = ?")
+            ps.append(value)
+        elif kind == "section":
+            parts.append("(json_extract(meta_json,'$.sections') = ?"
+                         " OR json_extract(meta_json,'$.sections') LIKE ?"
+                         " OR json_extract(meta_json,'$.section') = ?)")
+            ps += [value, value + " / %", value]
+    if not parts:
+        return "", []
+    return "(" + " OR ".join(parts) + ")", ps
+
+
 def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
                 origin=None, author=None, doc_id=None, codes=None,
                 lemma_like=None, folder=None, project=None,
-                date_from=None, date_to=None) -> list[int] | None:
+                date_from=None, date_to=None, has_attachments=None,
+                space=None, section=None, under=None,
+                author_role=None) -> list[int] | None:
     where, params = [], []
+    # Исключённые (устаревшие, с ошибками) источники, файлы и фрагменты не отдаём НИКОГДА
+    # и ни при каких фильтрах: это не пользовательский отбор, а состояние базы.
+    # Условие ставим только когда исключения реально есть: иначе каждый поиск платил бы
+    # сверкой со всей таблицей, а список разрешённых id перестал бы быть None.
+    if con.execute("SELECT EXISTS(SELECT 1 FROM exclusion)").fetchone()[0]:
+        exclusions.ensure_fresh(con)
+        where.append(exclusions.where_sql())
     if source:
-        if isinstance(source, (list, tuple, set)):
-            # срез «переписка» — сразу несколько корпусов: source IN (…)
-            values = [s for s in source if s]
-            where.append("source IN (" + ",".join("?" * len(values)) + ")")
-            params += values
+        pred, src_params = _source_clause(source)
+        if pred:
+            where.append(pred); params += src_params
+    if space:
+        where.append("json_extract(meta_json, '$.space') = ?"); params.append(space)
+    if section:
+        # Раздел/подраздел Confluence. Путь приходит либо строкой («Видео Встреч /
+        # Управляющий комитет»), либо списком уровней: приводим к строке и берём и сам
+        # раздел, и всё, что глубже него — иначе подраздел пришлось бы выбирать по листу.
+        path = (" / ".join(str(x) for x in section) if isinstance(section, (list, tuple))
+                else str(section)).strip()
+        if path == "__none__":
+            # фрагменты без раздела — только Confluence (у прочих корпусов sections пуст)
+            where.append("(source LIKE 'confluence%' AND "
+                         "IFNULL(json_extract(meta_json,'$.sections'),'')='')")
         else:
-            where.append("source = ?"); params.append(source)
+            where.append("(json_extract(meta_json,'$.sections') = ?"
+                         " OR json_extract(meta_json,'$.sections') LIKE ?"
+                         " OR json_extract(meta_json,'$.section') = ?)")
+            params += [path, path + " / %", path]
+    if under:
+        pred, ups = _under_clause(under)
+        if pred:
+            where.append(pred); params += ups
     if chtz:
         where.append("chtz = ?"); params.append(chtz.upper())
     if bp:
@@ -52,7 +144,68 @@ def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
     if origin:
         where.append("search_lc LIKE ?"); params.append(f"%{origin.lower()}%")
     if author:
-        where.append("search_lc LIKE ?"); params.append(f"%{author.lower()}%")
+        # Участник — НЕЗАВИСИМО от источника: одно имя должно находить и письма, и
+        # реплики Telegram. Раньше чат искался только по метке в тексте, а почта —
+        # только по author/sender_name, поэтому «Волгина» давала в TG и в почте разные
+        # наборы. Проверяются все места, где может стоять имя:
+        #   author        — колонка (у чата — участники эпизода, у письма — адрес);
+        #   sender_name   — имя отправителя письма;
+        #   participants  — JSON-список участников эпизода (чат, встреча);
+        #   to / cc       — адресаты письма: участник переписки — и автор, и получатель;
+        #   text          — метка реплики «[дд.мм чч:мм Имя]» (чат, транскрипт).
+        # Тело письма сюда не входит: упоминание имени — ещё не участие.
+        names = [a for a in (author if isinstance(author, (list, tuple, set)) else [author])
+                 if a and str(a).strip()]
+        # Одно лицо в разном написании: «Малов В.», «Малов В.А.», «Малов Василий» —
+        # один ключ `малов|в`. Без этого отбор по одному варианту не находил ни почту
+        # (там полное имя), ни ЧТЗ (там инициалы), ни чат (там «Имя Фамилия»).
+        pkeys = people.keys_of(names)
+        person_pred, person_params = None, []
+        if pkeys:
+            marks_sql = ",".join("?" * len(pkeys))
+            person_pred = ("id IN (SELECT chunk_id FROM chunk_codes"
+                           f" WHERE kind = 'person' AND code IN ({marks_sql}))")
+            person_params = list(pkeys)
+        parts, ps = [], []
+        for a in names:
+            needle = str(a).strip()
+            if author_role == "author":
+                # только собственные сообщения: метка реплики «[дд.мм чч:мм Имя]» в тексте
+                # (чат, транскрипт) либо отправитель письма. Участие в разговоре сюда
+                # не входит — иначе «мои сообщения» смешивались бы с «я был в чате».
+                parts.append("(text LIKE ?"
+                             " OR IFNULL(json_extract(meta_json,'$.sender_name'),'') LIKE ?)")
+                ps += [f"%{needle}]%", f"%{needle}%"]
+                continue
+            if author_role == "member":
+                # только присутствие: участники эпизода, адресаты письма. Текст не смотрим —
+                # упоминание имени в чужой реплике участием не является.
+                parts.append("(IFNULL(author,'') LIKE ?"
+                             " OR IFNULL(json_extract(meta_json,'$.participants'),'') LIKE ?"
+                             " OR IFNULL(json_extract(meta_json,'$.to'),'') LIKE ?"
+                             " OR IFNULL(json_extract(meta_json,'$.cc'),'') LIKE ?)")
+                ps += [f"%{needle}%"] * 4
+                continue
+            parts.append("(IFNULL(author,'') LIKE ?"
+                         " OR IFNULL(json_extract(meta_json,'$.sender_name'),'') LIKE ?"
+                         " OR IFNULL(json_extract(meta_json,'$.participants'),'') LIKE ?"
+                         " OR IFNULL(json_extract(meta_json,'$.to'),'') LIKE ?"
+                         " OR IFNULL(json_extract(meta_json,'$.cc'),'') LIKE ?"
+                         " OR text LIKE ?)")
+            ps += [f"%{needle}%"] * 5 + [f"%{needle}]%"]
+        if person_pred:
+            # связь «человек ↔ фрагмент» собрана по всем корпусам сразу, поэтому один
+            # ключ приносит и письма (полное имя), и чат («Имя Фамилия»), и ЧТЗ («Фамилия И.О.»).
+            # В режиме «только свои сообщения» личность автора документа тоже считается
+            # авторством: у ЧТЗ в тексте нет метки реплики, зато есть автор на титуле.
+            if author_role == "author":
+                parts.append(f"(source = 'chtz' AND {person_pred})")
+            else:
+                parts.append(person_pred)
+            ps += person_params
+        if parts:
+            where.append("(" + " OR ".join(f"({p})" for p in parts) + ")")
+            params += ps
     if lemma_like:
         # по леммам, а не по тексту: text_lemma уже в нижнем регистре,
         # а lower() в SQLite кириллицу не понижает — «ПМИ» через LOWER(text) не нашлось бы
@@ -60,6 +213,12 @@ def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
     if folder:
         # направление письма живёт в meta_json (INBOX/SENT): JSON1 есть в сборке sqlite3
         where.append("json_extract(meta_json, '$.folder') = ?"); params.append(folder)
+    if has_attachments is not None:
+        # вложения — измерение `attach` в chunk_codes: наличие строки = у фрагмента есть файл.
+        # Через таблицу, а не json_array_length(meta_json): фильтр по вложениям идёт на
+        # каждом запросе среза почты, а разбор JSON на 37 тыс. строк — это полный скан.
+        sub = "SELECT chunk_id FROM chunk_codes WHERE kind = 'attach'"
+        where.append(f"id {'IN' if has_attachments else 'NOT IN'} ({sub})")
     if project and project != "*":
         # метка проекта есть у каждого фрагмента; project="!<метка>" — «всё, кроме этого проекта»
         expr = "json_extract(meta_json, '$.project')"
@@ -81,8 +240,8 @@ def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
             raw = str(code).strip().upper()
             norm = metadata.codes_norm(raw)
             forms = [raw] + [n for n in norm if n != raw]
-            parts.append("id IN (SELECT chunk_id FROM chunk_codes WHERE code IN ("
-                         + ",".join("?" * len(forms)) + "))")
+            parts.append("id IN (SELECT chunk_id FROM chunk_codes WHERE kind IN ('fr','ft','chtz','bp')"
+                         " AND code IN (" + ",".join("?" * len(forms)) + "))")
             cparams += forms
         where.append("(" + " OR ".join(parts) + ")")
         params += cparams
@@ -147,8 +306,13 @@ def _length_weight(text: str, source: str | None = None) -> float:
     return base + min(rows, 12) * 0.05      # до +0.60 за наполненные строки таблицы
 
 
-def _is_substantive(text: str) -> bool:
+def _is_substantive(text: str, has_attachments: bool = False) -> bool:
     """Полноценный ли фрагмент: в нём есть на что смотреть, а не две строки таблицы.
+
+    Фрагмент с вложением считается полноценным независимо от длины текста: письмо-
+    сопроводиловка («Высылаю обновленную версию ПМИ v4…») по природе короткое, но именно
+    оно указывает на файл. Раньше такие письма попадали в «огрызки» и выбрасывались, если
+    в выдаче уже было ≥2 длинных фрагментов — вместе с единственной ссылкой на документ.
 
     Мини-глоссарий на 3 термина («ПФ | Печатная форма», «ТЧ | Табличная часть»)
     формально не пустой, но ответа не даёт — в выдаче он читается как шляпа.
@@ -157,6 +321,8 @@ def _is_substantive(text: str) -> bool:
     не мог попасть в выдачу, даже когда ранжирование ставило его высоко.
     """
     body = text or ""
+    if has_attachments:
+        return True
     rows = sum(1 for ln in body.splitlines() if "|" in ln and len(ln.strip()) > 12)
     n = len(body.strip())
     if rows >= 5 or (rows >= 3 and n >= 400):
@@ -353,21 +519,120 @@ def is_shell_chunk(text: str) -> bool:
     return sum(len(ln) for ln in rest) < 25
 
 
+_FILE_EXT = re.compile(
+    r"\b(?:xlsx|xlsm|xlsb|xls|docx|docm|doc|pdf|msg|eml|pptx|ppt|csv|txt|zip|7z|rar|png|jpe?g)\b")
+
+
+def attachment_names(record) -> list[str]:
+    """Имена вложений фрагмента из `meta_json` — для выдачи и подписи.
+
+    Отображаемое имя живёт только в JSON: в `chunk_codes` (kind='attach') лежит
+    нормализованная строка для поиска, и восстанавливать из неё «ПМИ_v4.xlsx»
+    нельзя — теряются подчёркивания и регистр.
+    """
+    raw = record.get("meta_json") if isinstance(record, dict) else None
+    if not raw:
+        return []
+    try:
+        meta = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    out: list[str] = []
+    for att in (meta.get("attachments") or []):
+        name = att.get("name") if isinstance(att, dict) else att
+        ctype = (att.get("content_type") if isinstance(att, dict) else "") or ""
+        name = str(name or "").strip()
+        # картинки подписи (`image001.png`, GUID-аватар) вложением не считаем: иначе флаг
+        # «есть вложение» горел бы у половины переписки, а короткое письмо-подпись
+        # перестало бы быть огрызком и вытесняло содержательные ответы
+        if name and store.attachment_kind(name, ctype) == store.DOC_ATTACH and name not in out:
+            out.append(name)
+    return out
+
+
+def attachment_matches(con, text: str, limit: int = 200) -> list[int]:
+    """Чанки, у которых имя вложения содержит запрос — поиск по имени файла.
+
+    Канал включается только когда запрос похож на имя файла: есть расширение
+    (`.xlsx`, `.docx`, …) или нормализованная строка не короче 10 символов. Иначе
+    любой запрос «ПМИ …» тянул бы все письма с вложениями по подстроке в имени —
+    «пми v4» совпадает с «нтз пми v4 xlsx», и выдача среза почты размывалась бы.
+    """
+    norm = store.norm_attachment(text)
+    if not norm:
+        return []
+    if not _FILE_EXT.search(norm) and len(norm) < 10:
+        return []
+    rows = con.execute(
+        "SELECT DISTINCT chunk_id FROM chunk_codes"
+        " WHERE kind = 'attach' AND code LIKE ? ORDER BY chunk_id LIMIT ?",
+        (f"%{norm}%", int(limit))).fetchall()
+    return [r[0] for r in rows]
+
+
 def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
                  author, doc_id, codes, threshold, lemma_like=None, folder=None,
                  per_doc_limit: int = 2, project=None,
-                 date_from=None, date_to=None) -> list[dict]:
+                 date_from=None, date_to=None, dedupe_chtz: bool = False,
+                 q_lemma_raw: str | None = None, has_attachments=None,
+                 q_original: str | None = None, space=None, section=None,
+                 under=None, author_role: str | None = None,
+                 deep: int | None = None) -> list[dict]:
     import time as _t
+    _TID = _trace_id()          # KB_TRACE_ID=<id> — печатать путь фрагмента по этапам
     t_start = _t.perf_counter()
     marks: dict[str, float] = {}
     def _mark(name: str) -> None:
         marks[name] = round((_t.perf_counter() - t_start) * 1000, 1)
     allowed = _filter_ids(con, source, chtz, bp, ft, fr, origin, author, doc_id, codes,
-                          lemma_like, folder, project, date_from, date_to)
+                          lemma_like, folder, project, date_from, date_to, has_attachments,
+                          space=space, section=section, under=under,
+                          author_role=author_role)
     _mark("filter")
     allowed_set = set(allowed) if allowed is not None else None
     if allowed_set is not None and not allowed_set:
         return []
+    # Скрытые исключениями id: даже там, где кодовая находка намеренно обходит фильтры
+    # (only_code), устаревший или ошибочный фрагмент отдавать нельзя.
+    hidden = exclusions.hidden_ids(con) if allowed_set is not None else set()
+
+    # Фразовый гейт для коротких «цитатных» запросов. FTS-AND пропускает фрагменты, где
+    # слова запроса стоят в разных местах («задание» в одном разделе, «отбор» в другом),
+    # а векторный канал тянет созвучное без единого общего слова: на «задание на отбор»
+    # в выдачу попадали ААБ07 и ААБ03, где этих слов нет вовсе. Если точная фраза запроса
+    # в корпусе есть (хотя бы два вхождения) — считаем подтверждёнными только её.
+    q_lemma = textutil.lemmatize(query)
+    q_terms = q_lemma.split()
+    if 2 <= len(q_terms) <= 4:
+        try:
+            rows = con.execute(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 400",
+                (f'"{q_lemma}"',)).fetchall()
+        except Exception:
+            rows = []
+        phrase_ids = {r[0] for r in rows}
+        if allowed_set is not None:
+            phrase_ids &= allowed_set
+        # «Все слова в любом порядке» — вторая допустимая лексическая опора. Раньше гейт
+        # оставлял ТОЛЬКО точную фразу: запрос «наименование груза в задании на перевозку»
+        # давал фразу целиком в 2 сводках цепочек, гейт сужал поиск до них, и сами письма
+        # с полем «Наименование груза» (там нет слова «задание») выпадали из выдачи совсем
+        # — срез «Почта» отдавал 2 фрагмента вместо десятков.
+        and_ids: set[int] = set()
+        try:
+            and_rows = con.execute(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 400",
+                (" AND ".join(f'"{t}"' for t in q_terms),)).fetchall()
+            and_ids = {r[0] for r in and_rows}
+            if allowed_set is not None:
+                and_ids &= allowed_set
+        except Exception:
+            and_ids = set()
+        if len(phrase_ids) >= 2:
+            gate = phrase_ids | and_ids
+            allowed_set = gate
+            marks["phrase_gate"] = len(gate)
+    _mark("phrase")
 
     # 1. лексический список (лемматизированный FTS5, BM25); сначала строгий AND, затем OR
     # пул кандидатов держим умеренным: расширение лексики тянет случайные частичные
@@ -383,6 +648,8 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
     # по разметке поиск по коду из текста отключался целиком (буcт не работал вообще)
     codes_q = metadata.codes_in_query(query)
     lex_ids: list[int] = []
+    coverage_ids: list[int] = []        # фрагменты, где есть ВСЕ слова запроса (FTS-AND)
+    phrase_ids: set[int] = set()        # из них — где есть дословная фраза запроса
     code_ids: list[int] = []
     if codes_q:
         for code in codes_q:
@@ -405,24 +672,113 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
                     # находка по коду из ТЕКСТА валидна и без разметки: у документов
                     # обследования fr_codes/ft_codes пустые, и фильтр по ним выбрасывал
                     # именно тот чанк, где код написан (id 4010 для «ПРД.01.12»).
-                    # Но только когда кодовый фильтр ЕДИНСТВЕННЫЙ: иначе находка по коду
-                    # обходит явные фильтры (--bp ЗКП отдавал письмо-резюме без кода БП)
-                    only_code = bool(codes) and not (chtz or bp or ft or fr)
+                    # Но только когда ЯВНЫХ фильтров нет вовсе: иначе находка по коду
+                    # обходит их (--bp ЗКП отдавал письмо-резюме без кода БП). Фильтр
+                    # источника тоже явный: срез «Confluence» не должен получать письма —
+                    # ровно это и было при `--source confluence` + коде в запросе.
+                    only_code = bool(codes) and not (chtz or bp or ft or fr or source
+                                                     or space or section or author
+                                                     or folder or origin or doc_id)
                     if (allowed_set is None or r[0] in allowed_set or only_code) \
-                            and r[0] not in code_ids:
+                            and r[0] not in hidden and r[0] not in code_ids:
                         code_ids.append(r[0])
-    for expr in ([q_lemma, " OR ".join(q_lemma.split())] if q_lemma else []):
+    # третий вариант — префиксный: «бюджетные» лемматизируется в «бюджетный», а в тексте
+    # стоит «бюджета» → «бюджет»; BM25 не связывает эти формы, и фрагмент «нет бюджета
+    # ни на одно лишнее хочу» не находился по запросу «бюджетные ограничения проекта»
+    # префикс берём по КОРНЮ (первые 5 букв), а не по лемме целиком: «бюджетные» →
+    # «бюджетный», а в тексте «бюджета» → «бюджет»; префикс «бюджетн*» такое не находит,
+    # а «бюдже*» находит обе формы
+    stems = [f"{t[:5]}*" for t in q_terms if len(t) >= 6]
+    exprs = [q_lemma, " OR ".join(q_lemma.split())] if q_lemma else []
+    if stems:
+        exprs.append(" OR ".join(stems))
+    # фильтр по источнику применяем ВНУТРИ FTS-запроса: иначе пул набивается чужими
+    # корпусами (ЧТЗ, модель), а при отборе «Чаты» от него остаются единицы — целевой
+    # фрагмент с рангом 1011 не попадал ни в lex, ни в выдачу
+    src_clause, src_params = "", []
+    _src_pred, _src_params = _source_clause(source)
+    if _src_pred:
+        src_clause = " AND " + _src_pred.replace("source", "c.source")
+        src_params = _src_params
+    for expr in exprs:
         if not expr:
             continue
-        rows = con.execute(
-            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-            (expr, k * 8),
-        ).fetchall()
+        # префиксному варианту нужен более широкий пул: он находит больше кандидатов,
+        # и целевой фрагмент с рангом 249 не попадал даже в 160 строк
+        # пул не должен зависеть от k: иначе смена «10 → 20» переставляет выдачу
+        # (фрагмент был 11-м при k=100 и пропадал при k=20)
+        limit = max(k * 40, 2000) if (stems and expr in stems) else max(k * 8, 600)
+        if src_clause:
+            rows = con.execute(
+                "SELECT f.rowid FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
+                "WHERE f.chunks_fts MATCH ?" + src_clause + " ORDER BY rank LIMIT ?",
+                (expr, *src_params, limit)).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
+                (expr, limit)).fetchall()
         lex_ids = [r[0] for r in rows if allowed_set is None or r[0] in allowed_set]
         if lex_ids:
+            # AND-выражение «все слова вопроса» — это полное покрытие, его надо наградить
+            # отдельно: RRF за позицию в FTS ставит такое письмо в один ряд с фрагментами,
+            # где есть только тема, и редкий код в тексте проигрывал коду в заголовке.
+            coverage_ids = list(lex_ids) if expr == q_lemma else []
             break
+    if _TID:
+        print(f"[trace] lex_ids={len(lex_ids)} цель={'есть #' + str(lex_ids.index(_TID) + 1) if _TID in lex_ids else 'НЕТ'}"
+              f" expr={expr[:70]!r}", file=sys.stderr, flush=True)
+    # 1c. дата/номер из запроса в ЗАГОЛОВКЕ документа. У встреч дата и тема живут только
+    # в doc_title («Видео Встреч / 29.01.2026_Вопросы к ЧТЗ»), а в тексте чанка их нет:
+    # запрос «видео 29.01.2026» отдавал другие встречи, хотя нужная есть в базе.
+    title_ids: list[int] = []
+    for token in re.findall(r"\d{2}[.\-/]\d{2}[.\-/]\d{2,4}", query or ""):
+        rows = con.execute(
+            "SELECT rowid FROM chunks WHERE doc_title LIKE ? ORDER BY chunk_no LIMIT ?",
+            (f"%{token}%", max(k * 6, 60))).fetchall()
+        for r in rows:
+            if (allowed_set is None or r[0] in allowed_set) and r[0] not in title_ids:
+                title_ids.append(r[0])
+    # ссылка Confluence в запросе: «…/pages/329586794/29.01.2026_Вопросы+к+ЧТЗ» —
+    # ищем по pageId в meta.url, иначе страницу «по ссылке» не найти
+    for pid in re.findall(r"/pages/(\d{6,})", query or ""):
+        rows = con.execute(
+            "SELECT rowid FROM chunks WHERE json_extract(meta_json,'$.url') LIKE ? "
+            "ORDER BY chunk_no LIMIT ?", (f"%{pid}%", max(k * 6, 60))).fetchall()
+        for r in rows:
+            if (allowed_set is None or r[0] in allowed_set) and r[0] not in title_ids:
+                title_ids.append(r[0])
+    # (канал по терминам в заголовке пробовал — «видео», «бюджет» есть в названиях многих
+    #  документов, и такие фрагменты вытесняли точные попадания; оставлен только канал дат)
     if code_ids:                     # точные совпадения кода — первыми в лексическом списке
         lex_ids = code_ids + [c for c in lex_ids if c not in code_ids]
+    if title_ids:                    # совпадение даты в заголовке — тоже первыми
+        lex_ids = title_ids + [c for c in lex_ids if c not in title_ids]
+
+    # 1a. имена вложений: «ПМИ_v4.xlsx» должен находить письмо, к которому файл приложен.
+    # До этой правки имя файла жило только в meta_json, и запрос по нему отдавал совсем
+    # другие письма — с похожим текстом, но без самого вложения.
+    att_ids = [c for c in attachment_matches(con, q_original or query)
+               if allowed_set is None or c in allowed_set]
+    if att_ids:
+        lex_ids = att_ids + [c for c in lex_ids if c not in att_ids]
+
+    # 1b. фразовый канал по ИСХОДНОМУ запросу. abbrev.expand раздувает «ПМИ v4» до
+    # «пми v4 программа методика испытание»: точная фраза перестаёт попадать в strict-AND,
+    # фразовый гейт (2–4 термина) отключается, и короткое письмо с этой фразой выпадает
+    # из лексики целиком — остаётся только вектор, которого не хватает против фильтра
+    # «огрызков». Фраза исходного запроса возвращает такие документы в пул.
+    raw_phrase = (q_lemma_raw or "").strip()
+    raw_terms = raw_phrase.split()
+    if 2 <= len(raw_terms) <= 4 and raw_phrase and raw_phrase != q_lemma:
+        try:
+            rows = con.execute(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 400",
+                ('"%s"' % raw_phrase,)).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        phrase_raw = [r[0] for r in rows if allowed_set is None or r[0] in allowed_set]
+        if phrase_raw:
+            lex_ids = phrase_raw + [c for c in lex_ids if c not in phrase_raw]
 
     # 2. векторный список; без доступа к провайдеру эмбеддингов деградируем до лексики
     _mark("lex")
@@ -441,7 +797,7 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
         vec = []
     elif allowed_set is None:
         cos_all = np.asarray(mat @ q_vec)
-        order = np.argsort(-cos_all)[: k * 8]
+        order = np.argsort(-cos_all)[: max(k * 8, 600)]
         vec = [(int(i) + 1, float(cos_all[i])) for i in order]
     else:
         idx = np.fromiter(allowed_set, dtype=np.int64) - 1
@@ -450,7 +806,7 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
         # пул кандидатов не может быть равен k*8: короткие чанки-подписи дают завышенный
         # косинус и вытесняют содержательные фрагменты ещё ДО переранжирования
         # (1656 на 1809 символов не попадал в топ-48 и потому исчезал из выдачи)
-        pool = max(k * 8, 200)
+        pool = max(k * 8, 600)
         order = np.argsort(-sub)[:pool]
         vec = [(int(idx[i]) + 1, float(sub[i])) for i in order]
         # резюме цепочек включаем в кандидаты независимо от пула: их сотни, и именно они
@@ -486,14 +842,22 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
     if rare_terms:
         expr = " OR ".join(rare_terms)
         try:
+            # пул редких терминов НЕ привязываем к k: при k=8 это 48 строк, и целевой
+            # чат-эпизод, стоящий в term-списке 49-м, терял буст (1.2+0.6*matched)/(60+rank).
+            # Замер: k=6/8 — «не найдено», k=12 (72 строки) — 6-е место. То есть провал
+            # зависел от размера выдачи, а не от релевантности.
             rows = con.execute(
                 "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-                (expr, k * 6),
+                (expr, max(k * 6, 200)),
             ).fetchall()
             term_ids = [r[0] for r in rows if allowed_set is None or r[0] in allowed_set]
         except sqlite3.OperationalError:
             term_ids = []
 
+    if _TID:
+        print(f"[trace] term_ids={len(term_ids)} редкие={rare_terms} "
+              f"цель={'есть' if _TID in term_ids else 'НЕТ'}",
+              file=sys.stderr, flush=True)
     # 3. слияние RRF
     scores: dict[int, float] = {}
     for rank, cid in enumerate(term_ids):
@@ -510,8 +874,46 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
             cos_map[cid] = float(np.asarray(mat[cid - 1]) @ q_vec)
     for rank, (cid, _cs) in enumerate(vec):
         scores[cid] = scores.get(cid, 0.0) + 1.0 / (config.RRF_K + rank + 1)
+    # 3b. полное покрытие запроса и дословная фраза. Механизм провала: «ПРД173 наименование
+    # груза» — письмо 15.01 содержит все три слова и имя поля «Наименование груза» в кавычках,
+    # но его косинус 0.37 (ниже порога 0.45), а лексический канал ставит его 9-м из 9: RRF
+    # за позицию (0.0145) меньше, чем у писем, где код есть только в теме письма. Итог — 39-е
+    # место при 26 слотах, в выдачу не попадало. Полное покрытие + фраза — сильный признак,
+    # он и должен решать, а не косинус по одному слову.
+    if coverage_ids:
+        cover_prio: set[int] = set(coverage_ids)
+        for cid in coverage_ids:
+            scores[cid] = scores.get(cid, 0.0) + 0.02
+        # дословная фраза из запроса (имя поля «Наименование груза» в кавычках) — среди
+        # фрагментов, где есть ВСЕ слова: фраза без покрытия не признак (проверено —
+        # плоский бонус за пару слов вытеснял точные попадания по косинусу).
+        phr = _query_phrase(q_original or query)
+        if phr:
+            _ph = coverage_ids[:400]
+            _marks = ",".join("?" * len(_ph))
+            _like = " OR ".join(["text LIKE ?"] * len(phr))
+            try:
+                for r in con.execute(
+                        f"SELECT id FROM chunks WHERE id IN ({_marks}) AND ({_like})",
+                        (*_ph, *[f"%{w}%" for w in phr])).fetchall():
+                    scores[r[0]] = scores.get(r[0], 0.0) + 0.035
+                    phrase_ids.add(r[0])
+            except sqlite3.Error:
+                pass
+    else:
+        cover_prio = set()
+    # точная дата в заголовке — сильный признак: поднимаем такие фрагменты над «похожими»
+    # встречами, у которых совпала тема, но не дата
+    for cid in (title_ids if 'title_ids' in dir() else []):
+        scores[cid] = scores.get(cid, 0.0) + 0.06
+    # (штраф за отсутствие даты в заголовке пробовал — он роняет целевые фрагменты
+    #  ниже порога отбора, поэтому оставлен только положительный буст)
 
     ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+    if _TID:
+        _posn = next((i + 1 for i, (c, _s) in enumerate(ranked) if c == _TID), None)
+        print(f"[trace] ranked={len(ranked)} цель_место={_posn} score={scores.get(_TID)} "
+              f"cos={cos_map.get(_TID)}", file=sys.stderr, flush=True)
     _mark("rrf")
     chunks = store.get_chunks(con, [cid for cid, _ in ranked])
     _mark("chunks")
@@ -558,6 +960,9 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
     # «6.2.5 Процесс ПРД.01.12 …»), — это начало описания, его и надо показать первым.
     # Без буста «часть 5 из 8» с плотной таблицей обгоняла «часть 1 из 8» по косинусу.
     code_prio: set[int] = set()
+    # имя файла — буквальное совпадение: косинус длинного запроса «ПМИ_v4.xlsx» ниже
+    # порога, но это не повод выбрасывать письмо, к которому файл приложен
+    att_prio: set[int] = set(att_ids)
     if codes_q:
         # мягкий буст: код в шапке = начало описания раздела. Именно мягкий, потому что
         # коды БП, ФР и ФТ могут совпадать (СКЛ03 — и процесс, и требование), и жёсткий
@@ -588,26 +993,75 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
 
     # 4. порог, дедупликация соседних чанков, лимит на документ
     out: list[dict] = []
+    # k — размер страницы, deep — сколько всего собираем после фильтров («искать далее»).
+    # Пулы кандидатов (vec/lex/term) считаются по k и НЕ растут от deep: иначе пагинация
+    # меняла бы ранжирование головы, и страницы переставали бы стыковаться.
+    cap = max(k, deep or k)
     seen: dict[tuple, dict] = {}
     per_doc: dict[tuple, int] = {}
+    seen_chtz: set[str] = set()      # при dedupe_chtz — какие ЧТЗ уже представлены в выдаче
     taken_sigs: list[tuple[str | None, set[str]]] = []
     thread_taken = 0
     THREAD_LIMIT = 3        # цепочек в выдаче не больше трёх: остальное — письма-первоисточники
     for cid, score in ranked:
         ch = chunks.get(cid)
+        if cid == _TID:
+            print(f"[trace] в цикле: чанк={'есть' if ch else 'НЕТ'} score={score:.5f} "
+                  f"out={len(out)} cap={cap} weak={cos_map.get(cid, 0.0) < threshold} "
+                  f"shell={is_shell_chunk((ch or {}).get('text') or '')}", file=sys.stderr, flush=True)
         if not ch:
             continue
         if is_shell_chunk(ch.get("text") or ""):
             continue          # название таблицы или оглавление без содержимого — шум в выдаче
+        if dedupe_chtz and ch.get("source") == "chtz":
+            # в срезе ЧТЗ одна строка выдачи = один ЧТЗ: пользователь спрашивает «в каком ЧТЗ
+            # это есть», а не «какой фрагмент». Без этого 4 чанка ФДС05 занимали слоты и
+            # релевантный МВА06 (ПФ «Задание на отбор с аналогами») не попадал в выдачу вовсе.
+            ccode = (ch.get("chtz") or "").strip().upper() or str(ch.get("doc_id") or "")
+            if ccode in seen_chtz:
+                continue
+        else:
+            ccode = ""
         cos = cos_map.get(cid, 0.0)
         # точное совпадение кода из запроса порогом не отсекается: косинус тут ни при чём,
         # код — это буквальное попадание (иначе «ПРД.01.12» терял чанк-начало раздела)
-        if q_vec is not None and cos < threshold and cid not in code_prio:
-            continue                        # в лексическом режиме cos неизвестен — не фильтруем
+        if q_vec is not None and cos < threshold and cid not in code_prio and cid not in att_prio \
+                and cid not in cover_prio \
+                and cid not in set(title_ids if 'title_ids' in dir() else []):
+            # Пока не набрали страницу (в ленте — всю глубину), добираем кандидатов с косинусом
+            # ниже порога: иначе при запросе «20 фрагментов» порог 0.45 отдавал 4–5 штук
+            # (длинные чат-эпизоды с разметкой дают 0.30–0.44). Такие помечаем weak, порядок
+            # сильных не меняется, поэтому в ленте они встают в хвост, а не в голову.
+            if len(out) >= cap:
+                continue
+        weak = bool(q_vec is not None and cos < threshold)
         key = (ch["source"], ch["doc_id"])
+        # у чата лимит «на документ» считается по ДНЮ: иначе одна переписка занимает
+        # все слоты (doc_id у чата — название чата, а не документ), и выдача из разных
+        # дней месяца режется до 4 фрагментов
+        limit_key = key
+        if ch.get("source") == "chat":
+            try:
+                _meta = json.loads(ch.get("meta_json") or "{}")
+            except (TypeError, ValueError):
+                _meta = {}
+            day = str(_meta.get("date_from") or "")[:10]
+            limit_key = (ch["source"], ch["doc_id"], day)
+            # Граница «соседства» в чате — не chunk_no: там нумерация частей начинается
+            # заново у каждого сообщения (1, 2), и «часть 1 из 2» следующего сообщения
+            # выглядела соседом «части 2 из 2» предыдущего. Содержательная часть
+            # отбрасывалась как дубль, а её «сосед» затем выбрасывался шагом 5 —
+            # обсуждение исчезало из выдачи целиком даже при k=100. Границу задаёт
+            # идентификатор сообщения в Telegram (meta_json.from).
+            key = (ch["source"], ch["doc_id"], day, _meta.get("from"))
+        atts = attachment_names(ch)
         item = {"id": cid, "score": round(score, 5),
                 "cos": (round(cos, 4) if q_vec is not None else None),
-                "degraded": degraded, **ch}
+                "weak": weak,
+                "degraded": degraded,
+                # явный ключ вложения: имена — для показа, флаг — для фильтров и для модели.
+                # Оба поля считаются из meta_json только для попавших в выдачу фрагментов.
+                "attachments": atts, "has_attachments": bool(atts), **ch}
         prev = seen.get(key)
         if prev and abs((ch["chunk_no"] or 0) - (prev["chunk_no"] or 0)) <= 1:
             # сосед по документу уже в выдаче. Раньше просто отбрасывали текущий, из-за чего
@@ -616,14 +1070,18 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
             # местами равные по типу фрагменты (шаг ПМИ 35 уезжал из-за шага 36 подлиннее)
             richer_now, len_now = _richness(item)
             richer_prev, _ = _richness(prev)
-            if richer_now >= 2 and richer_now > richer_prev:
+            # содержательность важнее «числа строк данных»: у чата таблиц нет вовсе,
+            # и часть с самим вопросом проигрывала короткому хвосту соседнего эпизода
+            sub_now = _is_substantive(ch.get("text") or "", bool(item.get("has_attachments")))
+            sub_prev = _is_substantive(prev.get("text") or "", bool(prev.get("has_attachments")))
+            if (sub_now and not sub_prev) or (richer_now >= 2 and richer_now > richer_prev):
                 for idx, kept in enumerate(out):
                     if kept.get("id") == prev.get("id"):
                         out[idx] = item
                         seen[key] = item
                         break
             continue
-        if per_doc.get(key, 0) >= per_doc_limit:
+        if per_doc.get(limit_key, 0) >= per_doc_limit:
             continue
         if ch.get("source") == "email_thread" and thread_taken >= THREAD_LIMIT:
             continue        # резюме и разделы не должны вытеснять сами письма
@@ -635,13 +1093,17 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
                        for doc, taken in taken_sigs):
             continue
         seen[key] = item
-        per_doc[key] = per_doc.get(key, 0) + 1
+        per_doc[limit_key] = per_doc.get(limit_key, 0) + 1
+        if ccode:
+            seen_chtz.add(ccode)
         if sig:
             taken_sigs.append((ch.get("doc_id"), sig))
         out.append(item)
+        if cid == _TID:
+            print(f"[trace] ДОБАВЛЕН в out: место {len(out)}", file=sys.stderr, flush=True)
         if ch.get("source") == "email_thread":
             thread_taken += 1
-        if len(out) >= k + 20:
+        if len(out) >= cap + 20:
             # запас нужен, чтобы правило «из соседей оставляем более содержательный» успело
             # сработать: содержательная часть таблицы часто стоит в ranked сразу за пустой
             break
@@ -652,10 +1114,22 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
     # 5. выбрасываем огрызки, если полноценных фрагментов хватает.
     # Лучше показать 2-3 содержательных, чем 6, где четыре — по два-три термина:
     # «полупустая шляпа» в выдаче раздражает сильнее, чем короткий список.
-    strong = [h for h in out if _is_substantive(h.get("text") or "")]
-    if len(strong) >= 2:
-        return strong[:k]
-    return out[:k]
+    strong = [h for h in out if _is_substantive(h.get("text") or "", h.get("has_attachments"))]
+    res = strong if len(strong) >= 2 else out
+    # 5б. дословная фраза из запроса — в голову выдачи. Косинус длинного письма ниже порога,
+    # а в глубокой ленте (cap = DEEP_POOL) слабые фрагменты набираются сотнями и обгоняют
+    # точное попадание по посерийному весу источника. Буквальное совпадение («Наименование
+    # груза» в кавычках) — признак сильнее любого косинуса, как и имя вложения.
+    if phrase_ids:
+        hoist = phrase_ids & set(coverage_ids)
+        if hoist:
+            res = [h for h in res if h.get("id") in hoist] + \
+                  [h for h in res if h.get("id") not in hoist]
+    if _TID:
+        _p = next((i + 1 for i, h in enumerate(res) if h.get("id") == _TID), None)
+        print(f"[trace] out={len(out)} strong={len(strong)} res={len(res)} "
+              f"цель_место={_p}", file=sys.stderr, flush=True)
+    return res[:cap]
 
 
 def _norm_code(s: str) -> str:
@@ -727,10 +1201,137 @@ def _code_head_hits(con, query: str, k: int, codes: list[str], **params) -> list
     return out
 
 
+def _doc_key(ch: dict) -> tuple:
+    """Ключ источника для повторов в ленте: (источник, документ)."""
+    return (ch.get("source"), ch.get("doc_id"))
+
+
+def _page_slice(hits: list[dict], offset: int, limit: int) -> tuple[list[dict], dict]:
+    """Страница ленты: срез одного и того же глубокого списка, без переранжирования.
+
+    «Искать далее» — продолжение выдачи, а не новый поиск: список считается один раз
+    (фиксированная глубина, пулы от размера страницы), поэтому страницы стыкуются без
+    пересечений, а голова не переставляется — в отличие от повторного вызова с большим k.
+
+    Внутри страницы сначала идут источники, которых не было на предыдущих страницах, потом
+    повторы (помечаются `same_doc`): обсуждение, где ответ лежит в «части 1», а выше показана
+    «часть 2» того же документа, доходит до пользователя, но не вытесняет новые документы.
+    """
+    chunk = hits[offset:offset + limit]
+    seen = {_doc_key(h) for h in hits[:offset]}
+    fresh = [h for h in chunk if _doc_key(h) not in seen]
+    repeat = [{**h, "same_doc": True} for h in chunk if _doc_key(h) in seen]
+    page = fresh + repeat
+    total = len(hits)
+    info = {"total": total, "offset": offset, "limit": limit,
+            "next_offset": offset + len(page),
+            "exhausted": offset + len(page) >= total}
+    return page, info
+
+
+def _neighbour_hits(con, query: str, hits: list[dict], limit: int = 15,
+                    cap: int = 24) -> dict[int, list[dict]]:
+    """Соседние фрагменты документов из выдачи — режим «шире»: {id родителя: [соседи]}.
+
+    «Дальше» отдаёт тот же уровень релевантности, «шире» заходит ВНУТРЬ документа: ответ часто
+    разбит на части, и рядом с показанной «частью 2» лежит «часть 1» с самим вопросом. Соседи
+    вставляются сразу за своим родителем (а не в хвост ленты), порог ниже основного (`0.30`).
+
+    Граница соседства зависит от источника: у почты/ЧТЗ/встреч это `chunk_no ± 1`, а у чата
+    `chunk_no` начинается заново у каждого сообщения (1, 2) — поэтому там сосед определяется
+    идентификатором сообщения (`meta_json.from`), иначе «соседом» оказывались все «части 2»
+    чата сразу (замер: 1636 лишних фрагментов на один запрос).
+    """
+    if not hits:
+        return {}
+    try:
+        q_vec = embed.embed_one_cached(query)
+    except Exception:                       # нет сети/ключа — «шире» просто не расширит
+        return {}
+    mat = store.load_vectors()
+    have = {h.get("id") for h in hits}
+    out: dict[int, list[dict]] = {}
+    total = 0
+    for h in hits[:limit]:
+        src, doc = _doc_key(h)
+        if not doc:
+            continue
+        if src == "chat":
+            try:
+                meta = json.loads(h.get("meta_json") or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            msg_id = meta.get("from")
+            if msg_id is None:
+                continue
+            rows = con.execute(
+                "SELECT id FROM chunks WHERE source='chat' AND doc_id=? "
+                "AND json_extract(meta_json,'$.from')=? LIMIT 8", (doc, msg_id)).fetchall()
+        else:
+            base_no = h.get("chunk_no") or 0
+            near = [n for n in (base_no - 1, base_no + 1) if n > 0]
+            if not near:
+                continue
+            marks = ",".join("?" * len(near))
+            rows = con.execute(
+                f"SELECT id FROM chunks WHERE source=? AND doc_id=? AND chunk_no IN ({marks}) "
+                "LIMIT 4", (src, doc, *near)).fetchall()
+        for (cid,) in rows:
+            if cid in have:
+                continue
+            cos = float(np.asarray(mat[cid - 1]) @ q_vec)
+            if cos < config.COS_THRESHOLD_NEIGHBOUR:
+                continue
+            ch = store.get_chunks(con, [cid]).get(cid)
+            if not ch:
+                continue
+            atts = attachment_names(ch)
+            out.setdefault(h.get("id"), []).append(
+                {"id": cid, "score": 0.0, "cos": round(cos, 4), "weak": True,
+                 "degraded": False, "neighbour": True, "attachments": atts,
+                 "has_attachments": bool(atts), **ch})
+            have.add(cid)
+            total += 1
+        if total >= cap:
+            break
+    for items in out.values():
+        items.sort(key=lambda x: -(x.get("cos") or 0))
+    return out
+
+
+def _query_phrase(q: str) -> list[str]:
+    """Дословные фразы из запроса (2–3 значимых слова) в вариантах регистра.
+
+    Имя поля или термин в источнике обычно написано с заглавной и в кавычках
+    («Наименование груза»), а в запросе — строчными. SQLite `lower()` кириллицу не
+    понижает, поэтому варианты перечисляются явно и ищутся как подстроки.
+    """
+    words = re.findall(r"[А-Яа-яЁёA-Za-z]{4,}", q or "")
+    out: list[str] = []
+    for n in (3, 2):
+        for i in range(len(words) - n + 1):
+            low = " ".join(w.lower() for w in words[i:i + n])
+            cap = low[:1].upper() + low[1:]
+            for v in (low, cap):
+                if v not in out:
+                    out.append(v)
+    return out[:6]
+
+
+def _trace_id() -> int:
+    """id фрагмента из `KB_TRACE_ID` для трассировки пути по этапам поиска."""
+    raw = os.environ.get("KB_TRACE_ID", "")
+    return int(raw) if raw.isdigit() else 0
+
+
 def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None,
            ft=None, fr=None, origin=None, author=None, doc_id=None, lemma_like=None,
            folder=None, project=None, threshold: float = config.COS_THRESHOLD,
-           respect_codes: bool = True, date_from=None, date_to=None) -> list[dict]:
+           respect_codes: bool = True, date_from=None, date_to=None,
+           has_attachments=None, space=None, section=None, under=None,
+           author_role: str | None = None, deep: int | None = None,
+           wider: bool = False) -> list[dict]:
+    _TID = _trace_id()          # KB_TRACE_ID=<id> — печатать путь фрагмента по этапам
     con = store.connect()
     LAST_TIMINGS.clear()
     LAST_TIMINGS["passes"] = []
@@ -738,7 +1339,11 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
         if project is None:
             project = config.DEFAULT_PROJECT      # по умолчанию — только основной проект
         # аббревиатуры («КП», «ТЧ», «НСИ») дают слабый вектор и не имеют лексической опоры:
-        # дописываем расшифровки — замер на срезе ПМИ поднял целевой пункт с 19-го места на 1-е
+        # дописываем расшифровки — замер на срезе ПМИ поднял целевой пункт с 19-го места на 1-е.
+        # Леммы ДО expand сохраняем отдельно: по ним ищется точная фраза исходного запроса,
+        # иначе растянутый запрос теряет точные попадания (см. _hybrid_once, блок «1b»).
+        q_lemma_raw = textutil.lemmatize(query)
+        q_original = query          # до expand: по нему ищется имя файла вложения
         query = abbrev.expand(query)
         # в почте и переписке «режим кода» вредит: у писем нет размеченных fr_codes/chtz,
         # и фильтр «своих кодов» срезает выдачу до пары писем. Здесь код — обычный текст.
@@ -746,14 +1351,32 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
             isinstance(source, (list, tuple, set)) and "chat" in source)
         codes = (metadata.codes_in_query(query)
                  if respect_codes and not (fr or ft or chtz) and not mail_scope else [])
-        thr = min(threshold, 0.35) if codes else threshold
-        # при явном коде/документе берём больше фрагментов из одного источника
-        per_doc = 6 if (codes or doc_id or chtz) else 4
+        thr = min(threshold, config.COS_THRESHOLD_WIDE) if wider else (
+            min(threshold, 0.35) if codes else threshold)
+        # Один ЧТЗ — одна строка выдачи, и в срезе ЧТЗ, и в общем поиске: пользователь
+        # спрашивает «в каком ЧТЗ это описано», а не «какой фрагмент». Иначе 3 чанка ШЛГ01
+        # (1413/1411/1408) и 4 чанка ФДС05 вытесняли МВА06 из top-k целиком.
+        # Исключение — явный фильтр по ЧТЗ/документу: там цель прочитать всё в одном ЧТЗ.
+        dedupe_chtz = not (chtz or doc_id)
+        # при явном коде/документе берём больше фрагментов из одного источника.
+        # Отбор по чату — особый случай: у чата doc_id и есть «документ», поэтому лимит
+        # «4 на документ» отдавал максимум 4 фрагмента на весь чат вместо k.
+        chat_scope = bool(doc_id) or source == "chat" or (
+            isinstance(source, (list, tuple, set)) and set(source) == {"chat"})
+        if chat_scope:
+            per_doc = max(k, 8)
+        else:
+            per_doc = 6 if (codes or doc_id or chtz) else 4
         params = {"source": source, "chtz": chtz, "bp": bp, "ft": ft, "fr": fr,
                   "origin": origin, "author": author, "doc_id": doc_id,
+                  "author_role": author_role,
                   "lemma_like": lemma_like, "folder": folder, "project": project,
                   "threshold": thr, "per_doc_limit": per_doc,
-                  "date_from": date_from, "date_to": date_to}
+                  "date_from": date_from, "date_to": date_to,
+                  "dedupe_chtz": dedupe_chtz, "space": space, "section": section,
+                  "under": under,
+                  "q_lemma_raw": q_lemma_raw, "q_original": q_original,
+                  "has_attachments": has_attachments, "deep": deep}
         if codes:
             # кодовой части — 40 % слотов: расширение до 70 % поднимало в топ реестры ФР
             # («Реестр ФР: СКЛ05 …»), потому что код у них в заголовке повторяется чаще
@@ -762,6 +1385,9 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
             extra = _hybrid_once(con, query, k, codes=None,
                                  **{**params, "threshold": threshold})
             seen = {h["id"] for h in hits}
+            # при дедупе по ЧТЗ второй проход не должен вернуть ещё один фрагмент того же
+            # ЧТЗ: он уже представлен в выдаче первым проходом
+            chtz_taken = {str(h.get("chtz") or "").upper() for h in hits if h.get("chtz")}
             # однотипные записи чужих кодов (паспорта других ЧТЗ) в контекст не берём:
             # они почти дословно повторяют нужный, но вводят в заблуждение кодом/темой
             want = {c.upper() for c in codes}
@@ -775,6 +1401,8 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
                     break
                 if h["id"] in seen:
                     continue
+                if dedupe_chtz and str(h.get("chtz") or "").upper() in chtz_taken:
+                    continue
                 # чужие паспорта/оглавления (документ без нашего кода) — отбрасываем,
                 # если своих код-содержащих фрагментов уже достаточно
                 if len([x for x in hits if _relevant(x)]) >= 2 and not _relevant(h):
@@ -785,9 +1413,35 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
             hits = _hybrid_once(con, query, k, codes=None, **params)
         if not hits and codes:
             hits = _hybrid_once(con, query, k, codes=None, **params)
+        if wider:
+            # «шире» = ниже порог (уже в thr) + соседние фрагменты документа, прикреплённые
+            # К СВОЕЙ карточке (`neighbours`), а не отдельными слотами ленты: иначе сосед с
+            # cos 0.46 вытеснял из страницы попадание с cos 0.63
+            near = _neighbour_hits(con, query, hits)
+            for h in hits:
+                items = near.get(h.get("id"))
+                if items:
+                    h["neighbours"] = [{"id": x["id"], "cos": x.get("cos"),
+                                        "source": x.get("source"),
+                                        "label": describe(x)} for x in items[:3]]
         return hits
     finally:
         con.close()
+
+
+def hybrid_paged(query: str, *, limit: int = config.TOP_K, offset: int = 0,
+                 wider: bool = False, **kw) -> dict:
+    """Одна страница ленты + сведения о глубине (кнопка «искать далее»).
+
+    Список считается один раз с фиксированной глубиной `DEEP_POOL`, страница — срез этого
+    списка. Поэтому страницы стыкуются без пересечений и потерь, а порядок не зависит ни от
+    `limit`, ни от номера страницы.
+    """
+    depth = config.DEEP_POOL
+    hits = hybrid(query, k=limit, deep=depth, wider=wider, **kw)
+    page, info = _page_slice(hits, offset, limit)
+    info["hits"] = page
+    return info
 
 
 def describe(ch: dict) -> str:
@@ -817,11 +1471,12 @@ def describe(ch: dict) -> str:
         if cc:
             shown = ", ".join(cc[:1]) + (f" и ещё {len(cc) - 1}" if len(cc) > 1 else "")
             parts.append(f"копия: {shown}")
-        atts = [str(a.get("name") or "") for a in (meta.get("attachments") or []) if isinstance(a, dict)]
-        atts = [a for a in atts if a]
+        # вложения — только документы: картинки подписи (`image001.png`, GUID-аватар)
+        # в подписи не показываем, иначе «вложений 1: {B9C3904B…}.png» у половины писем
+        atts = attachment_names(ch)
         if atts:
             shown = ", ".join(a[:40] for a in atts[:2]) + (f" и ещё {len(atts) - 2}" if len(atts) > 2 else "")
-            parts.append(f"вложений {len(atts)}: {shown}")
+            parts.append(f"📎 вложений {len(atts)}: {shown}")
         origin = (ch.get("origin") or "").strip()
         if origin:
             parts.append(origin)

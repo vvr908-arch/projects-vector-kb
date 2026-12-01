@@ -1,0 +1,642 @@
+// Левая панель: лента вопросов и выдачи. Два вида одного ответа —
+// «Фрагменты» (без модели) и «Синтез» (с цитатами), переключаются без перезагрузки.
+import {
+  $, el, api, qs, state, sourceLabel, sourceShort, ruDate, nfmt, toast, errorBlock,
+  skeleton, renderRich, escapeHtml
+} from './util.js';
+import { reveal, openChunk } from './tree.js';
+
+let lastMessage = null;      // DOM последнего ответа
+let lastQuery = '';
+let eventSource = null;
+
+// ------------------------------------------------------------------ рендер
+
+function hitCard(hit, index) {
+  const card = el('div', 'hit');
+  card.dataset.id = hit.id;
+  const head = el('div', 'hit-h');
+  head.innerHTML =
+    `<span class="hit-n">${index + 1}</span>` +
+    `<span class="hit-t" title="${escapeHtml(hit.label || hit.title)}">${escapeHtml(hit.title)}</span>` +
+    `<span class="tag">${escapeHtml(sourceShort(hit.source))}</span>` +
+    (hit.same_doc ? '<span class="tag" title="этот документ уже был на странице выше">тот же документ</span>' : '') +
+    `<span class="score">${hit.cos != null ? Number(hit.cos).toFixed(2) : ''}</span>`;
+  card.appendChild(head);
+
+  if (hit.section) {
+    const sec = el('div', 'hit-sec');
+    sec.innerHTML = '<b>Раздел:</b> ' + escapeHtml(hit.section);
+    card.appendChild(sec);
+  }
+  if (hit.snippet) card.appendChild(el('div', 'hit-snip', hit.snippet));
+
+  // участники чата: кто и сколько сообщений внутри фрагмента
+  if (hit.speakers && hit.speakers.length) {
+    const spk = el('div', 'hit-spk');
+    spk.innerHTML = 'участники: ' + hit.speakers.slice(0, 4)
+      .map((s) => `<b>${escapeHtml(s.name)}</b> ${s.msgs}`).join(' · ');
+    card.appendChild(spk);
+  } else if (hit.attachments && hit.attachments.length) {
+    const att = el('div', 'hit-spk');
+    att.innerHTML = `вложений: <b>${hit.attachments.length}</b> — ` +
+      escapeHtml(hit.attachments.slice(0, 2).map((a) => a.name || a).join(', '));
+    card.appendChild(att);
+  }
+
+  // «шире» прикрепляет к карточке соседние фрагменты документа: «часть 1» к показанной «части 2»
+  addNeighbours(card, hit.neighbours);
+
+  const acts = el('div', 'hit-a');
+  const treeBtn = el('button', null, 'В дереве');
+  treeBtn.onclick = () => reveal(hit);
+  acts.appendChild(treeBtn);
+  if (hit.url) {
+    const a = document.createElement('a');
+    a.className = 'btn tiny';
+    a.href = hit.url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = 'Источник ↗';
+    acts.appendChild(a);
+  }
+  const meta = [hit.fr ? 'ФР ' + hit.fr : '', hit.date ? ruDate(hit.date) : ''].filter(Boolean).join(' · ');
+  if (meta) acts.appendChild(el('span', 'hit-note', meta));
+  card.appendChild(acts);
+  return card;
+}
+
+// ------------------------------------------------- лента: «искать далее» и «шире»
+// Обе кнопки продолжают ОДНУ И ТУ ЖЕ выдачу: сервер ранжирует список с фиксированной
+// глубиной и отдаёт срез, поэтому страницы стыкуются и голова не переставляется.
+
+function addNeighbours(card, list) {
+  if (!card || !list || !list.length || card.querySelector('.hit-nb')) return;
+  const nb = el('div', 'hit-spk hit-nb');
+  nb.innerHTML = 'рядом в документе: ' + list
+    .map((x) => `<a href="#" data-id="${x.id}">${
+      escapeHtml(String(x.label || x.id).slice(0, 70))}</a>`)
+    .join(' · ');
+  nb.querySelectorAll('a').forEach((a) => {
+    a.onclick = (e) => { e.preventDefault(); openChunk(+a.dataset.id); };
+  });
+  card.appendChild(nb);
+}
+
+function feedQuery(params, offset, wider) {
+  return qs({ ...params, offset: offset || 0, wider: wider ? 1 : '' });
+}
+
+function feedFooter(box, data) {
+  const foot = el('div', 'hit-a feed-foot');
+  const shown = (data.hits || []).length;
+  const total = data.total != null ? data.total : shown;
+  const done = data.done != null ? data.done : (data.offset || 0) + shown;
+  foot.appendChild(el('span', 'hit-note', `показано ${done} из ${total} прошедших порог`));
+  if (done < total) {
+    const more = el('button', null, `Искать далее (ещё ${total - done})`);
+    more.onclick = () => feedMore(box, !!(box._feed && box._feed.wider));
+    foot.appendChild(more);
+  }
+  const wide = el('button', null, 'Шире: порог 0.35 + рядом лежащие фрагменты');
+  wide.onclick = () => feedMore(box, true);
+  foot.appendChild(wide);
+  return foot;
+}
+
+async function feedMore(box, wider) {
+  const feed = box._feed;
+  if (!feed || !feed.params || feed.busy) return;
+  feed.busy = true;
+  const old = box.querySelector('.feed-foot');
+  if (old) old.remove();
+  const wait = el('div', 'hit-note', wider ? 'ищу шире…' : 'догружаю…');
+  box.appendChild(wait);
+  try {
+    const offset = wider ? 0 : feed.offset;
+    const data = await api('/api/search?' + feedQuery(feed.params, offset, wider));
+    const list = box.querySelector('.hits');
+    const fresh = (data.hits || []).filter((h) => !feed.ids.includes(h.id));
+    let n = feed.ids.length;
+    fresh.forEach((hit) => list.appendChild(hitCard(hit, n++)));
+    // «шире» дорисовывает соседей и к УЖЕ показанным карточкам: их id повторяются,
+    // тел фрагментов сервер не меняет, добавляются только ссылки «рядом в документе»
+    if (wider) {
+      (data.hits || []).forEach((hit) => {
+        addNeighbours(list.querySelector(`.hit[data-id="${hit.id}"]`), hit.neighbours);
+      });
+    }
+    feed.ids = feed.ids.concat(fresh.map((h) => h.id));
+    feed.offset = data.next_offset != null ? data.next_offset : offset + fresh.length;
+    feed.wider = !!wider;
+    wait.remove();
+    if (!fresh.length) {
+      const nbTotal = wider
+        ? (data.hits || []).reduce((s, h) => s + (h.neighbours || []).length, 0) : 0;
+      box.appendChild(el('div', 'hit-note', wider
+        ? (nbTotal ? `добавлены ссылки на соседние фрагменты: ${nbTotal}`
+                   : 'шире ничего нового не добавило')
+        : 'новых фрагментов нет'));
+    }
+    box.appendChild(feedFooter(box, { ...data, offset: offset, done: feed.ids.length,
+      hits: fresh, total: data.total }));
+    if (fullMode) applyFullMode(true);
+  } catch (e) {
+    wait.textContent = 'ошибка: ' + (e.message || e);
+  } finally {
+    feed.busy = false;
+  }
+}
+
+function fragsBlock(data) {
+  const box = el('div', 'view-frags bubble');
+  if (!data.hits || !data.hits.length) {
+    box.appendChild(el('div', 'empty-s', 'Ничего не найдено. Попробуйте другой код или формулировку, ' +
+      'снять фильтры источников или расширить период.'));
+    return box;
+  }
+  const list = el('div', 'hits');
+  data.hits.forEach((hit, i) => list.appendChild(hitCard(hit, i)));
+  box.appendChild(list);
+
+  const metrics = el('div', 'metrics');
+  const parts = [
+    `<span><b>${data.hits.length}</b> фрагм.</span>`,
+    `<span><b>${data.ms != null ? (data.ms / 1000).toFixed(1) : '—'} с</b>${data.cached ? ' · кэш' : ''}</span>`,
+    '<span>BM25 + вектор</span>'
+  ];
+  const bySource = {};
+  data.hits.forEach((hit) => { bySource[hit.source] = (bySource[hit.source] || 0) + 1; });
+  parts.push('<span>' + Object.entries(bySource)
+    .map(([k, v]) => `${escapeHtml(sourceLabel(k))} ${v}`).join(' · ') + '</span>');
+  if (data.from || data.to) {
+    parts.push('<span>период: ' + [data.from ? ruDate(data.from) : '…',
+      data.to ? ruDate(data.to) : 'сегодня'].join(' — ') + '</span>');
+  }
+  metrics.innerHTML = parts.join('');
+  box.appendChild(metrics);
+
+  // лента: кнопки «искать далее / шире» — только там, где сервер вернул глубину выдачи
+  if (data.total != null) {
+    const shown = (data.hits || []).length;
+    // offset — это НАЧАЛО следующей страницы, а не текущей: на нём стоит кнопка «дальше»
+    box._feed = { params: data._params || null,
+                  offset: data.next_offset != null ? data.next_offset : (data.offset || 0) + shown,
+                  ids: (data.hits || []).map((h) => h.id), wider: !!data.wider };
+    if (box._feed.params) box.appendChild(feedFooter(box, data));
+  }
+  return box;
+}
+
+function answerBlock(data) {
+  const box = el('div', 'view-answer bubble');
+  const text = el('div');
+  text.innerHTML = renderRich(data.answer || '');
+  box.appendChild(text);
+
+  if (data.sources && data.sources.length) {
+    const srcs = el('div', 'sources');
+    data.sources.forEach((s) => {
+      const row = el('div', 'src');
+      const meta = [
+        s.chtz ? s.chtz : sourceLabel(s.source),
+        s.fr ? 'ФР ' + s.fr : '',
+        s.page ? 'стр. ' + s.page : ''
+      ].filter(Boolean).join(' · ');
+      row.innerHTML = `<span class="k">S${s.n}</span><span>` +
+        `<span class="t">${escapeHtml(s.title || s.label)}</span>` +
+        (meta ? ' · ' + escapeHtml(meta) : '') +
+        '</span>';
+      if (s.url) {
+        const a = document.createElement('a');
+        a.className = 'u';
+        a.href = s.url;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.textContent = '↗';
+        row.appendChild(a);
+      }
+      srcs.appendChild(row);
+    });
+    box.appendChild(srcs);
+  }
+
+  const metrics = el('div', 'metrics');
+  const usage = data.usage || {};
+  const bits = [];
+  if (usage.prompt_tokens != null) {
+    const cached = (usage.prompt_tokens_details || {}).cached_tokens;
+    bits.push(`<span><b>${nfmt(usage.prompt_tokens)}</b> in${cached ? ` (кэш ${nfmt(cached)})` : ''}</span>`);
+  }
+  if (usage.completion_tokens != null) bits.push(`<span><b>${nfmt(usage.completion_tokens)}</b> out</span>`);
+  if (data.elapsed != null) bits.push(`<span><b>${Number(data.elapsed).toFixed(1)} с</b></span>`);
+  if (data.ms != null) bits.push(`<span>всего <b>${(data.ms / 1000).toFixed(1)} с</b></span>`);
+  if (data.cached) bits.push('<span>кэш</span>');
+  if (bits.length) {
+    metrics.innerHTML = bits.join('');
+    box.appendChild(metrics);
+  }
+  return box;
+}
+
+// ------------------------------------------------------------------ сообщения
+
+function pushUser(text) {
+  const thread = $('#thread');
+  const msg = el('div', 'msg user');
+  msg.appendChild(el('span', 'who', 'Вопрос · ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })));
+  msg.appendChild(el('div', 'bubble', text));
+  thread.appendChild(msg);
+  thread.scrollTop = thread.scrollHeight;
+}
+
+function pushBot() {
+  const thread = $('#thread');
+  const msg = el('div', 'msg bot');
+  msg.appendChild(el('span', 'who', 'Поиск'));
+  thread.appendChild(msg);
+  thread.scrollTop = thread.scrollHeight;
+  lastMessage = msg;
+  return msg;
+}
+
+function setWho(msg, text) {
+  const who = msg.querySelector('.who');
+  if (who) who.textContent = text;
+}
+
+function stageLine(msg, label) {
+  const wrap = el('div', 'bubble');
+  const line = el('div', 'stage');
+  line.innerHTML = '<span class="spin"></span><span>' + escapeHtml(label) + '</span>';
+  wrap.appendChild(line);
+  msg.appendChild(wrap);
+  return wrap;
+}
+
+// ------------------------------------------------------------------ запросы
+
+// авторов можно указать несколько через запятую: «Игорь Борискин, Мария Михайлова»
+function splitAuthorList(value) {
+  return (value || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function currentParams(query, k) {
+  // все корпуса — это отсутствие фильтра: с явным списком всех source гибридный поиск
+  // уходит в «почтовый» режим и перестаёт опираться на коды ЧТЗ/ФР
+  const all = state.sources.length > 0 && state.selected.size >= state.sources.length;
+  const sources = all ? null : (state.selected.size ? Array.from(state.selected) : ['__none__']);
+  return {
+    q: query,
+    k: k,
+    source: sources,
+    project: state.project,
+    from: state.from,
+    to: state.to,
+    author: splitAuthorList(state.author),
+    role: state.authorRole || '',
+    att: state.onlyAtt ? 1 : '',
+    chat: state.chat,
+    section: state.section,
+    // единый фильтр подчинённых (чаты, разделы, реестры) — несколько значений
+    // и только те, чей источник сейчас выбран: снятый источник не должен оставлять
+    // висящий фильтр, обнуляющий выдачу
+    under: Array.from(state.under || []).filter((k) => {
+      const pre = String(k).split(':')[0];
+      const src = (pre === 'section' || pre === 'doc' || pre === 'file') ? 'confluence' : pre;
+      if (!sources) return true;
+      return sources.some((s) => String(s) === src ||
+        (src === 'confluence' && String(s).startsWith('confluence')));
+    })
+  };
+}
+
+async function searchOnly(query, msg) {
+  const pending = stageLine(msg, 'ищу по базе…');
+  try {
+    const params = currentParams(query, state.k);
+    const data = await api('/api/search?' + qs(params));
+    pending.remove();
+    data._params = params;      // лента: те же фильтры для «искать далее» и «шире»
+    data.from = state.from;
+    data.to = state.to;
+    setWho(msg, `${data.hits.length} фрагм. · ${(data.ms / 1000).toFixed(2)} с${data.cached ? ' · из кэша' : ''}`);
+    msg.appendChild(fragsBlock(data));
+    // режим «целиком» применяем ПОСЛЕ вставки в DOM: раньше вызов шёл из fragsBlock,
+    // когда блока ещё не было в документе, и новые ответы приходили обрезанными
+    if (fullMode) applyFullMode(true);
+    if (!state.last) state.last = {};
+    state.last.hits = data.hits;
+    state.last.query = query;
+    $('#thread').scrollTop = $('#thread').scrollHeight;
+  } catch (e) {
+    pending.remove();
+    setWho(msg, 'ошибка поиска');
+    msg.appendChild(errorBlock(String(e.message || e)));
+  }
+}
+
+function askStream(query, msg) {
+  if (eventSource) { eventSource.close(); eventSource = null; }
+  const pending = stageLine(msg, 'ищу по базе…');
+  const url = '/api/ask/stream?' + qs(currentParams(query, state.k));
+  const es = new EventSource(url);
+  eventSource = es;
+  let hitsBox = null;
+
+  es.addEventListener('stage', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.stage === 'search') {
+      pending.querySelector('.stage span:last-child').textContent = 'ищу по базе…';
+    } else if (d.stage === 'synth') {
+      pending.querySelector('.stage span:last-child').textContent =
+        `нашёл ${d.found} фрагм., синтезирую ответ…`;
+    }
+  });
+
+  es.addEventListener('hits', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (pending.parentElement) pending.remove();
+    setWho(msg, `${d.hits.length} фрагм. · ${(d.ms / 1000).toFixed(2)} с · синтез`);
+    d.from = state.from;
+    d.to = state.to;
+    hitsBox = fragsBlock(d);
+    msg.appendChild(hitsBox);
+    if (!state.last) state.last = {};
+    state.last.hits = d.hits;
+    state.last.query = query;
+    $('#thread').scrollTop = $('#thread').scrollHeight;
+  });
+
+  es.addEventListener('answer', (ev) => {
+    const d = JSON.parse(ev.data);
+    msg.appendChild(answerBlock(d));
+    if (!state.last) state.last = {};
+    state.last.ask = d;
+    setWho(msg, `ответ · ${d.found ? 'по ' + (d.sources ? d.sources.length : 0) + ' источникам' : 'нет данных'} · ` +
+      `${(d.elapsed != null ? Number(d.elapsed).toFixed(1) : '—')} с`);
+    $('#thread').scrollTop = $('#thread').scrollHeight;
+  });
+
+  es.addEventListener('error', (ev) => {
+    let message = 'поток прервался';
+    try { message = JSON.parse(ev.data).message || message; } catch (e) { /* это сетевой onerror */ }
+    es.close();
+    eventSource = null;
+    if (pending.parentElement) pending.remove();
+    msg.appendChild(errorBlock(message));
+  });
+
+  es.addEventListener('done', () => {
+    es.close();
+    eventSource = null;
+  });
+
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED) return;
+    es.close();
+    eventSource = null;
+    if (pending.parentElement) pending.remove();
+    if (!msg.querySelector('.view-answer')) {
+      msg.appendChild(errorBlock('соединение с сервером прервалось — запустите вопрос заново'));
+    }
+  };
+}
+
+// ------------------------------------------------------- карточка требования (/fr)
+// `/fr <код>` даёт тот же ответ, что бот и TUI: реестр ФР мастер-файла, наличие ЧТЗ
+// со ссылкой на первоисточник и обсуждения кода в чатах/почте/встречах. Раньше ввод
+// уходил синтезом модели, хотя подсказка в композере обещала карточку требования.
+const FR_RE = /^\/fr\b\s*(.*)$/i;
+
+function frLink(text, url) {
+  if (!url) return document.createTextNode(text);
+  const a = document.createElement('a');
+  a.className = 'u';
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.textContent = text;
+  return a;
+}
+
+function frBlock(data) {
+  const box = el('div', 'view-fr bubble');
+  if (!data.found) {
+    box.appendChild(el('div', 'empty-s', data.error ||
+      `по коду ${data.code || ''} ни реестра ФР, ни ЧТЗ не нашлось`));
+    return box;
+  }
+  const m = data.master || {};
+  const head = el('div', 'fr-head');
+  const pairs = [m.ft ? 'ФТ ' + m.ft : '', m.fr ? 'ФР ' + m.fr : ''].filter(Boolean);
+  head.innerHTML = `<b>${escapeHtml(data.code)}</b>` +
+    (pairs.length ? ' · ' + escapeHtml(pairs.join(' · ')) : '');
+  box.appendChild(head);
+
+  const bits = [m.name, m.cls, m.object].filter(Boolean);
+  if (bits.length) box.appendChild(el('div', 'fr-meta', bits.join(' · ')));
+
+  const verdict = el('div', 'fr-verdict');
+  verdict.appendChild(document.createTextNode('ЧТЗ: '));
+  verdict.appendChild(frLink(data.verdict || '—', data.url));
+  box.appendChild(verdict);
+
+  // переходы внутрь базы: запись реестра ФР из мастер-файла, текст ЧТЗ, сводная карточка
+  // доработки. Раньше переход был только у состава доработки, хотя остальные слои тоже
+  // лежат в индексе фрагментами
+  const jumps = [
+    [data.master_id, 'Мастер-файл'],
+    [data.chtz_chunk_id, 'Текст ЧТЗ'],
+    [data.card_id, 'Состав доработки']
+  ].filter(([id]) => id);
+  if (jumps.length) {
+    const row = el('div', 'fr-jump');
+    jumps.forEach(([id, label]) => {
+      const btn = el('button', 'btn tiny', label + ' → фрагмент ' + id);
+      btn.onclick = () => openChunk(Number(id));
+      row.appendChild(btn);
+    });
+    box.appendChild(row);
+  }
+  if ((data.mentions || []).length) {
+    const row = el('div', 'fr-meta');
+    row.appendChild(document.createTextNode('Упоминается в ЧТЗ: '));
+    data.mentions.forEach((x, i) => {
+      if (i) row.appendChild(document.createTextNode(' · '));
+      row.appendChild(frLink(x.code, x.url));
+    });
+    box.appendChild(row);
+  }
+  if (m.doc_title) {
+    box.appendChild(el('div', 'fr-meta',
+      'Мастер-файл: ' + (data.master_file || '') + ' → ' + m.doc_title));
+  }
+  const disc = data.discussions || [];
+  if (disc.length) {
+    box.appendChild(el('div', 'fr-sec', 'Обсуждения'));
+    disc.forEach((d) => {
+      const row = el('div', 'fr-disc');
+      const who = [d.date, d.origin, d.author].filter(Boolean).join(' · ');
+      row.innerHTML = `<span class="k">${escapeHtml(who)}</span> «` +
+        escapeHtml(String(d.snippet || '').slice(0, 240)) + '»';
+      if (d.url) row.appendChild(frLink(' ↗', d.url));
+      box.appendChild(row);
+    });
+  } else {
+    box.appendChild(el('div', 'fr-meta', 'Обсуждений по коду не найдено'));
+  }
+  return box;
+}
+
+async function frCard(code, msg) {
+  const key = (code || '').trim().split(/\s+/)[0];
+  if (!key) {
+    setWho(msg, 'карточка требования');
+    msg.appendChild(el('div', 'bubble',
+      'Укажите код: /fr ПРД43 или /fr ТПП03 — покажу ФТ/ФР, наличие ЧТЗ и обсуждения.'));
+    return;
+  }
+  const pending = stageLine(msg, 'собираю карточку требования…');
+  try {
+    const data = await api('/api/fr/' + encodeURIComponent(key));
+    pending.remove();
+    setWho(msg, `карточка ${data.code || key}`);
+    msg.appendChild(frBlock(data));
+    $('#thread').scrollTop = $('#thread').scrollHeight;
+  } catch (e) {
+    pending.remove();
+    setWho(msg, 'ошибка карточки');
+    msg.appendChild(errorBlock(String(e.message || e)));
+  }
+}
+
+export function send() {
+  const ta = $('#q');
+  const text = ta.value.trim();
+  if (!text) return;
+  // карточка требования не зависит от фильтров корпусов: команду разбираем до проверки выбора
+  const frMatch = text.match(FR_RE);
+  if (frMatch) {
+    $('#empty')?.remove();
+    pushUser(text);
+    lastQuery = text;
+    ta.value = '';
+    ta.style.height = '32px';
+    const msg = pushBot();
+    setWho(msg, 'карточка требования');
+    frCard(frMatch[1] || '', msg);
+    return;
+  }
+  if (!state.selected.size) { toast('Не выбран ни один источник: нажмите «ВСЁ» или включите корпус'); return; }
+  $('#empty')?.remove();
+  pushUser(text);
+  const msg = pushBot();
+  lastQuery = text;
+  ta.value = '';
+  ta.style.height = '32px';
+  if (state.mode === 'ask') askStream(text, msg);
+  else searchOnly(text, msg);
+}
+
+// переключение режима: показываем то, что уже есть; синтез досчитываем по требованию
+export function applyMode(mode, { rerun = true } = {}) {
+  state.mode = mode;
+  document.body.dataset.mode = mode;
+  document.querySelectorAll('#modeSeg button').forEach((b) => {
+    b.classList.toggle('on', b.dataset.mode === mode);
+  });
+  $('#modeHint').textContent = mode === 'frags'
+    ? 'BM25 + bge-m3, без модели'
+    : 'синтез ответа моделью, цитаты обязательны';
+  $('#composerMode').textContent = mode === 'frags' ? 'модель не вызывается' : 'вызов модели, цитаты';
+  $('#q').placeholder = mode === 'frags'
+    ? 'Найти фрагменты по базе: код ФР, объект, формулировка…'
+    : 'Спросить по базе: код ФР, объект, договорённость…';
+
+  if (!rerun || !lastMessage || !lastQuery) return;
+  if (mode === 'ask' && !lastMessage.querySelector('.view-answer')) {
+    // фрагменты уже есть — синтез идёт поверх них (поиск возьмётся из кэша сервера)
+    lastMessage.appendChild(stageLine(lastMessage, 'синтезирую по найденным фрагментам…'));
+    askStream(lastQuery, lastMessage);
+  }
+}
+
+// ------------------------------------------------- режим «показывать целиком»
+// В выдаче по умолчанию сниппет обрезан; по кнопке подгружаем полный текст фрагмента
+// (тот же /api/chunk, что и карточка) и разворачиваем его в карточке выдачи.
+let fullMode = false;
+const fullTextCache = new Map();
+
+async function applyFullMode(on) {
+  fullMode = on;
+  const btn = $('#fullToggle');
+  if (btn) {
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+  try { localStorage.setItem('kb.full', on ? '1' : '0'); } catch (e) { /* приватный режим */ }
+  const cards = [...document.querySelectorAll('.hits .hit')];
+  for (const card of cards) {
+    const id = Number(card.dataset.id);
+    const snip = card.querySelector('.hit-snip');
+    if (!id || !snip) continue;
+    if (!snip.dataset.snip) snip.dataset.snip = snip.textContent;
+    if (!on) {
+      snip.textContent = snip.dataset.snip;
+      snip.classList.remove('full');
+      continue;
+    }
+    let text = fullTextCache.get(id);
+    if (text == null) {
+      try {
+        const d = await api('/api/chunk?' + qs({ id }));
+        text = d.text || '';
+      } catch (e) {
+        text = snip.dataset.snip || '';
+      }
+      fullTextCache.set(id, text);
+    }
+    snip.textContent = text;
+    snip.classList.add('full');
+  }
+}
+
+export function initChat() {
+  $('#modeSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (btn) applyMode(btn.dataset.mode);
+  });
+  $('#fullToggle').onclick = () => applyFullMode(!fullMode);
+  try {
+    if (localStorage.getItem('kb.full') === '1') applyFullMode(true);
+  } catch (e) { /* приватный режим */ }
+  $('#send').onclick = send;
+  $('#q').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  $('#q').addEventListener('input', (e) => {
+    const ta = e.target;
+    ta.style.height = '32px';
+    ta.style.height = Math.min(120, ta.scrollHeight) + 'px';
+  });
+
+  const asks = $('#asks');
+  const samples = [
+    'Как заполняется серия и дата годности при поступлении?',
+    'Что изменилось в требованиях по ФР ТПП03?',
+    'Кто отвечает за заведение справочника статей расходов?'
+  ];
+  samples.forEach((text) => {
+    const chip = el('span', 'ask', text.length > 42 ? text.slice(0, 40) + '…' : text);
+    chip.title = text;
+    chip.dataset.q = text;
+    asks.appendChild(chip);
+  });
+  asks.addEventListener('click', (e) => {
+    const chip = e.target.closest('.ask');
+    if (!chip) return;
+    $('#q').value = chip.dataset.q || chip.title || chip.textContent;
+    send();
+  });
+}

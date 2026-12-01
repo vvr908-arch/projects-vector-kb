@@ -167,6 +167,37 @@ def path_of(dotted: str, default: Any = None) -> pathlib.Path | None:
 
 _SECRET_FILES = ("{home}/.env", "{home}/kb/.env", "~/.kb/secrets.env")
 
+# Переменные, которые мастер первого запуска пишет в kb/.env: без загрузки в
+# окружение они действовали бы только для секретов, а модельные настройки
+# читались бы мимо файла — «настроил в интерфейсе, а CLI не видит».
+ENV_EXPORT_KEYS = ("KB_API_BASE", "KB_API_KEY", "KB_EMBED_MODEL", "KB_EMBED",
+                   "KB_EMBED_BUILD", "KB_CHAT_MODEL", "KB_ANSWER_MODEL", "KB_CHEAP_MODEL",
+                   "KB_PROJECT", "KB_HOME", "KB_DATA", "KB_PROJECT_CONFIG")
+
+
+def load_env() -> dict:
+    """Экспортировать настройки из .env проекта в окружение процесса.
+
+    Приоритет у уже заданных переменных окружения: .env — значения по умолчанию,
+    а не перебивка (`set KB_EMBED=local` в консоли должно работать).
+    """
+    exported: dict = {}
+    seen = set()
+    for pattern in _SECRET_FILES:
+        path = pathlib.Path(pattern.format(home=home())).expanduser()
+        if not path.exists() or path in seen:
+            continue
+        seen.add(path)
+        for key, val in _parse_env_file(path).items():
+            if key not in ENV_EXPORT_KEYS or not val:
+                continue
+            if os.environ.get(key):
+                continue
+            os.environ[key] = val
+            exported[key] = val
+    return exported
+
+
 
 def _parse_env_file(path: pathlib.Path) -> dict:
     out: dict = {}

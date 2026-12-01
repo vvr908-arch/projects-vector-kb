@@ -98,7 +98,7 @@ sources:
     keep_timestamps: true
     sources:
       - {path: transcripts, kind: bitlink_full}
-      - {path: qa_15-10-26, kind: qa}
+      - {path: qa_transcripts, kind: qa}
 ```
 
 ```bash

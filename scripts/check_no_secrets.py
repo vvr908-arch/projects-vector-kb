@@ -26,7 +26,12 @@ PATTERNS = [
     (r"sk-[A-Za-z0-9]{16,}", "ключ API"),
     (r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b", "токен Telegram-бота"),
     (r"(?i)api_hash\s*[=:]\s*[0-9a-f]{20,}", "api_hash Telegram"),
-    (r"(?i)(?:password|passwd|pwd)\s*[=:]\s*['\"]?(?!<|\$|_secret|credentials)[^\s'\"]{6,}",
+    # значение пароля — литерал в кавычках или голое слово; `proxy["password"] = parsed.password`
+    # и `password: str = ""` — это код, а не секрет, поэтому такие формы исключены
+    # значение — литерал в той же строке: без скобок/точек/кавычек (это отсекает код вида
+    # `proxy["password"] = parsed.password` и `password=c["EXCHANGE_PASSWORD"]`),
+    # без переноса строки (иначе `password:` подхватывает следующую строку кода)
+    (r"(?i)\b(?:password|passwd|pwd)\b[ \t]*[=:][ \t]*['\"]?(?!<|\$|_|credentials)[^\s'\"\[\](){}.]{6,}",
      "пароль в открытом виде"),
     (r"(?i)(?:token|secret|api_key)\s*[=:]\s*['\"]?[A-Za-z0-9_\-]{20,}", "токен в открытом виде"),
     (r"BEGIN [A-Z ]*PRIVATE KEY", "приватный ключ"),

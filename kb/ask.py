@@ -186,7 +186,8 @@ def _related(groups: list[dict], question: str, limit: int = 3) -> list[dict]:
         con = store.connect()
         rows = con.execute(
             """SELECT * FROM chunks
-               WHERE text_lemma LIKE ? AND source IN ('chtz', 'modeling', 'confluence')
+               WHERE text_lemma LIKE ? AND (source IN ('chtz', 'modeling')
+                                            OR source LIKE 'confluence%')
                LIMIT 600""", (f"%{term}%",)).fetchall()
         con.close()
     except Exception:
@@ -291,7 +292,8 @@ def ask(question: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
         ft=None, fr=None, origin=None, author=None, lemma_like=None, folder=None,
         project=None, threshold: float = config.COS_THRESHOLD,
         model: str | None = None, history: list[dict] | None = None,
-        verified: str | None = None, date_from=None, date_to=None) -> dict:
+        verified: str | None = None, date_from=None, date_to=None,
+        under=None) -> dict:
     started = time.monotonic()
     search_query = question
     # короткий вопрос («а там что?») сам по себе не ищется — опираемся на предыдущий
@@ -300,7 +302,7 @@ def ask(question: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
     hits = search.hybrid(search_query, k=k, source=source, chtz=chtz, bp=bp, ft=ft, fr=fr,
                          origin=origin, author=author, lemma_like=lemma_like,
                          folder=folder, project=project, threshold=threshold,
-                         date_from=date_from, date_to=date_to)
+                         date_from=date_from, date_to=date_to, under=under)
     return answer_from_hits(hits, question, model=model, history=history,
                             verified=verified, started=started)
 

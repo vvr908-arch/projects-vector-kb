@@ -1,8 +1,10 @@
 """Нормализация текста, коды ФР/ЧТЗ, лемматизация для полнотекстового индекса."""
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
+import pathlib
 import re
 import unicodedata
 
@@ -71,7 +73,32 @@ def _fallback_stem(w: str) -> str:
 
 
 def lemmatize(text: str) -> str:
-    """Нормализованная строка для FTS: леммы без стоп-слов, коды сохраняются."""
+    """Нормализованная строка для FTS: леммы без стоп-слов, коды сохраняются.
+
+    Результат кэшируется на диск (`kb/data/lemma_cache.sqlite`): лемматизация стоит
+    ~0,3 с на чанк, и полная пересборка 37 тыс. фрагментов упиралась в 3,5–4 часа —
+    из-за этого сборка попадала в таймаут ночного прогона и обрывалась на середине.
+    Тексты между ночами почти не меняются, поэтому кэш снимает почти всю работу.
+    """
+    body = text or ""
+    if len(body) < 40:                     # короткие строки считаются мгновенно
+        return _lemmatize_raw(body)
+    key = _text_key(body)
+    hit = _MEM.get(key)
+    if hit is None:
+        hit = _disk_get(key)
+        if hit is not None and len(_MEM) < _MEM_CAP:
+            _MEM[key] = hit
+    if hit is not None:
+        return hit
+    val = _lemmatize_raw(body)
+    if len(_MEM) < _MEM_CAP:
+        _MEM[key] = val
+    _disk_put(key, val)
+    return val
+
+
+def _lemmatize_raw(text: str) -> str:
     out: list[str] = []
     for tok in WORD_RE.findall((text or "").lower()):
         if tok in _STOP:
@@ -81,6 +108,86 @@ def lemmatize(text: str) -> str:
             continue
         out.append(_lemma(tok))
     return " ".join(out)
+
+
+# --------------------------------------------------------------- кэш лемм на диске
+_MEM: dict[str, str] = {}
+_MEM_CAP = 20000
+_CACHE_CON = None
+_CACHE_PATH = pathlib.Path(__file__).resolve().parent / "data" / "lemma_cache.sqlite"
+_PENDING: dict[str, str] = {}
+
+
+def _text_key(text: str) -> str:
+    return hashlib.md5(text.strip().lower().encode("utf-8")).hexdigest()
+
+
+def _cache_con():
+    """Соединение с кэшем лемм: отдельный файл, чтобы не мешать сборке и вебу."""
+    global _CACHE_CON
+    if _CACHE_CON is not None:
+        return _CACHE_CON
+    try:
+        import sqlite3
+        _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(_CACHE_PATH, timeout=5)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("CREATE TABLE IF NOT EXISTS lemma(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.commit()
+        _CACHE_CON = con
+    except Exception:                      # noqa: BLE001 — кэш не критичен для работы
+        _CACHE_CON = False
+    return _CACHE_CON or None
+
+
+def _disk_get(key: str) -> str | None:
+    con = _cache_con()
+    if con is None:
+        return None
+    try:
+        row = con.execute("SELECT value FROM lemma WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+    except Exception:                      # noqa: BLE001
+        return None
+
+
+def _disk_put(key: str, value: str) -> None:
+    _PENDING[key] = value
+    if len(_PENDING) >= 500:
+        flush_cache()
+
+
+def flush_cache() -> int:
+    """Записать накопленные леммы одним пакетом (вызывается по ходу и на выходе)."""
+    global _PENDING
+    con = _cache_con()
+    if con is None or not _PENDING:
+        _PENDING = {}
+        return 0
+    batch, _PENDING = _PENDING, {}
+    try:
+        con.executemany("INSERT OR REPLACE INTO lemma(key, value) VALUES (?, ?)",
+                        list(batch.items()))
+        con.commit()
+        return len(batch)
+    except Exception:                      # noqa: BLE001
+        return 0
+
+
+def cache_stats() -> dict:
+    con = _cache_con()
+    if con is None:
+        return {"ok": False}
+    try:
+        n = con.execute("SELECT COUNT(*) FROM lemma").fetchone()[0]
+        size = _CACHE_PATH.stat().st_size // 1024 if _CACHE_PATH.exists() else 0
+        return {"ok": True, "rows": n, "kb": size, "path": str(_CACHE_PATH)}
+    except Exception:                      # noqa: BLE001
+        return {"ok": False}
+
+
+atexit.register(flush_cache)
 
 
 def sha1(text: str) -> str:

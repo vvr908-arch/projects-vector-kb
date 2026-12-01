@@ -20,6 +20,12 @@ from . import config, metadata
 
 GAP = timedelta(minutes=45)
 MAX_EPISODE_CHARS = 1400
+# Перекрытие соседних эпизодов: последние сообщения уходящего эпизода повторяются
+# в начале следующего, если это тот же календарный день. Обсуждение одного вопроса
+# часто выходит за границу 45-минутной паузы, и без перекрытия ответ теряет вопрос,
+# а «делаю» — предмет. Ограничение «в пределах даты» держит контекст осмысленным:
+# повторять вчерашние реплики в сегодняшнем эпизоде — шум, а не контекст.
+OVERLAP_MSGS = 2
 
 # --- классификация сообщений -------------------------------------------------
 STICKER_MARKS = ("[стикер]", "[гиф]", "[кружок]", "[анимация]")
@@ -99,17 +105,45 @@ def load_messages(path, limit: int | None = None) -> list[dict]:
 
 
 def build_episodes(msgs: list[dict], chat_title: str) -> tuple[list[dict], dict]:
+    # Порядок: по времени, при равных секундах — по id сообщения. Иначе окно могло
+    # закрыться на сообщении с меньшим id, чем начало («from 3588 → to 3587» в базе).
+    msgs = sorted(msgs, key=lambda m: (m["date"], str(m.get("id") or "")))
     groups: list[list[dict]] = []
     cur: list[dict] = []
     size = 0
+
+    def _own(group: list[dict]) -> int:
+        """Символов «своего» текста, без перенесённого хвоста предыдущего эпизода."""
+        return sum(len(m["text"]) + 1 for m in group if not m.get("overlap"))
+
     for m in msgs:
-        if cur and (m["date"] - cur[-1]["date"] > GAP or size + len(m["text"]) > MAX_EPISODE_CHARS):
+        # Лимит считаем по собственному тексту группы, а НЕ по всему тексту с хвостом:
+        # одно длинное сообщение (ответ AI на 3–5 тыс. символов) переполняло лимит,
+        # эпизод сбрасывался, его хвост становился новым эпизодом и переполнялся снова —
+        # получалась цепочка почти одинаковых окон с одним и тем же началом.
+        if cur and (m["date"] - cur[-1]["date"] > GAP
+                    or (size - sum(len(x["text"]) + 1 for x in cur if x.get("overlap"))
+                        + len(m["text"]) > MAX_EPISODE_CHARS)):
             groups.append(cur)
-            cur, size = [], 0
+            # контекст на стыке: хвост эпизода переходит в следующий, если день тот же
+            same_day = m["date"].date() == cur[-1]["date"].date()
+            cur = [dict(x, overlap=True) for x in cur[-OVERLAP_MSGS:]] if same_day else []
+            size = sum(len(x["text"]) + 1 for x in cur)
         cur.append(m)
         size += len(m["text"]) + 1
     if cur:
         groups.append(cur)
+
+    # Окно, все сообщения которого уже входят в другое окно, — не новый эпизод, а его
+    # укороченная версия (тот же старт, тот же текст частей). Оставляем только maximal
+    # окна: так в базу не попадают по 3–4 версии одного обсуждения.
+    sets = [frozenset(str(m.get("id")) for m in g) for g in groups]
+    keep: list[list[dict]] = []
+    for i, grp in enumerate(groups):
+        if any(i != j and sets[i] < sets[j] for j in range(len(groups))):
+            continue
+        keep.append(grp)
+    groups = keep
 
     stats = {"groups": len(groups), "dropped": 0, "kept": 0,
              "msgs_total": len(msgs), "msgs_kept": 0, "acks_kept": 0, "images_kept": 0}
@@ -124,16 +158,36 @@ def build_episodes(msgs: list[dict], chat_title: str) -> tuple[list[dict], dict]
             stats["dropped"] += 1
             continue
 
-        body = [f"[{m['date'].strftime('%d.%m %H:%M')} {m['author'] or '—'}] {m['text']}"
-                for m in grp if m["text"]]
-        text = "\n".join(body)
+        # контекст цитат: ответ без исходного сообщения и пересылка без автора
+        # читаются как обрывки («согласен», «делаю») — поэтому исходный текст
+        # приводится строкой выше, а не подменяет реплику
+        body: list[str] = []
+        for m in grp:
+            if m.get("reply_text"):
+                who = m.get("reply_author") or "—"
+                body.append(f"  ↳ в ответ на [{who}]: «{m['reply_text']}»")
+            if m.get("forward_author"):
+                body.append(f"  ↳ переслано от {m['forward_author']}")
+            if m["text"]:
+                body.append(f"[{m['date'].strftime('%d.%m %H:%M')} {m['author'] or '—'}] {m['text']}")
+        head = f"[{chat_title} · {grp[0]['date'].strftime('%d.%m.%Y')}]"
+        text = "\n".join([head] + body)
         codes = sorted({c for m in grp for c in metadata.codes_in_text(m["text"])})
         fr, ft = metadata.classify(codes)
         bp_code, bp_name = metadata.bp_for_codes(fr)
         people = sorted({m["author"] for m in grp if m["author"]})
-        episodes.append({
-            "doc_id": chat_title,
+        # имена файлов эпизода: попадают в метаданные и в карточку фрагмента
+        files: list[str] = []
+        for m in grp:
+            name = (m.get("media_name") or "").strip()
+            if name and "document" in str(m.get("media") or "").lower() and name not in files:
+                files.append(name)
+        episodes.append({"doc_id": chat_title,
             "doc_title": chat_title,
+            # chunk_no — порядковый номер эпизода в чате. Без него все фрагменты чата
+            # имели номер 0: листание ±1 и дерево «чат → фрагменты» шли в случайном
+            # порядке, а дедупликация по (source, doc_id, chunk_no) считала их дублями.
+            "chunk_no": len(episodes),
             "date_from": grp[0]["date"].isoformat(),
             "date_to": grp[-1]["date"].isoformat(),
             "from_msg": grp[0]["id"],
@@ -150,6 +204,7 @@ def build_episodes(msgs: list[dict], chat_title: str) -> tuple[list[dict], dict]
             "acks": acks,
             "images": images,
             "has_task": task_inside,
+            "attachments": files,
         })
         stats["kept"] += 1
         stats["msgs_kept"] += len(grp)

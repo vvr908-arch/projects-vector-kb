@@ -65,6 +65,13 @@ def _file_date(path: Path) -> str | None:
         return None
 
 
+def _ru_date(value) -> str:
+    """ISO «2026-11-06» → «06.11.2026» — человекочитаемая дата в заголовке чанка."""
+    s = str(value or "")[:10]
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", s)
+    return f"{m.group(3)}.{m.group(2)}.{m.group(1)}" if m else s
+
+
 def _name_date(name: str) -> str | None:
     """Дата, зашитая в имя документа: `2024_07_18_Отчет_об_обследовании` → 2024-07-18."""
     match = _NAME_DATE_RE.search(name or "")
@@ -184,6 +191,76 @@ def _split_long(text: str, limit: int = PART_LIMIT, hard: int = PART_HARD) -> li
 PART_LABELS = {"email": "Письмо", "chat": "Сообщение", "meeting": "Запись встречи"}
 
 
+def _split_by_lines(text: str, limit: int = 1500) -> list[str]:
+    """Одно длинное сообщение: резать по строкам, а не по символам.
+
+    Сообщение на 8000 знаков (вставленный JSON, длинный лог) нельзя разрывать
+    посреди строки: кусок `"scription": …` невозможно ни прочитать, ни
+    процитировать, а в эмбеддинг он попадает как мусор. Режем по переводу
+    строки; строка, которая сама длиннее лимита, режется по границе слова.
+    """
+    out: list[str] = []
+    cur = ""
+    for line in text.splitlines():
+        if len(line) > limit:
+            if cur:
+                out.append(cur)
+                cur = ""
+            while len(line) > limit:
+                cut = line.rfind(" ", 0, limit)
+                cut = cut + 1 if cut > limit // 2 else limit
+                out.append(line[:cut].strip())
+                line = line[cut:].strip()
+            if line:
+                cur = line
+            continue
+        if cur and len(cur) + len(line) + 1 > limit:
+            out.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        out.append(cur)
+    return [p for p in out if p]
+
+
+def _split_messages(text: str, limit: int = 1500, hard: int = 1500) -> list[str]:
+    """Резать чат по границам сообщений (строки «[дд.мм чч:мм Имя] ...»).
+
+    Раньше чат резался тем же кодом, что и документы: по абзацам, а при
+    отсутствии абзацев — по символам. В эпизоде абзацев нет (каждая реплика —
+    отдельная строка), поэтому разрез приходился на середину строки:
+    «[21.11 14:05 Иван] текст…[21.11 14:07», — сообщение теряло автора и хвост.
+    Такая часть ещё и попадала в эмбеддинг как обрубок, без метки автора.
+    """
+    text = (text or "").strip()
+    if len(text) <= hard:
+        return [text]
+    # каждая реплика начинается с метки; склеенный текст уже содержит их
+    parts = re.split(r"(?m)^(?=\[\d{2}\.\d{2}\s\d{2}:\d{2}\s)", text)
+    parts = [p.strip() for p in parts if p and p.strip()]
+    if len(parts) <= 1:                       # метки не распознаны — старый путь
+        return _split_long(text, limit=limit, hard=hard)
+    out: list[str] = []
+    cur = ""
+    for p in parts:
+        if len(p) > hard:                     # одна реплика длиннее лимита
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.extend(_split_by_lines(p, limit=limit))
+            continue
+        if cur and len(cur) + len(p) + 1 > limit:
+            out.append(cur)
+            cur = p
+        else:
+            cur = f"{cur}\n{p}" if cur else p
+    if cur:
+        out.append(cur)
+    return [p for p in out if p]
+
+
+
 def _mail_context(e: dict) -> str:
     """Шапка письма для индексируемого текста: от кого, когда, тема.
 
@@ -229,7 +306,15 @@ def _expand_parts(eps: list[dict]) -> list[dict]:
     out: list[dict] = []
     for e in eps:
         src = e.get("source") or "chat"
-        pieces = _split_long(e.get("text") or "") if src in PART_LABELS else [e.get("text") or ""]
+        raw = e.get("text") or ""
+        if src == "chat":
+            # чат режем по репликам, а не по абзацам: иначе разрез приходится
+            # на середину строки и сообщение теряет автора
+            pieces = _split_messages(raw)
+        elif src in PART_LABELS:
+            pieces = _split_long(raw)
+        else:
+            pieces = [raw]
         if src == "email":
             # шапка письма — в тексте, а не только в метаданных: тогда отправитель, дата
             # и тема попадают в эмбеддинг и в полнотекстовый индекс
@@ -237,7 +322,20 @@ def _expand_parts(eps: list[dict]) -> list[dict]:
             label = f"Письмо · {header}" if header else "Письмо"
         else:
             label = PART_LABELS.get(src, src)
+        if src == "chat":
+            # База нумерации — номер эпизода + 1: одночастный эпизод №1 (chunk_no=1000)
+            # больше не совпадает с первой частью эпизода №0 (1000+1=1001). Без сдвига
+            # ключ (source, doc_id, chunk_no) склеивал разные эпизоды — 14 таких пар
+            # оставалось после первой чистой сборки.
+            base = (int(e.get("chunk_no") or 0) + 1) * 1000
+        else:
+            base = 0
         if len(pieces) <= 1:
+            if src == "chat":
+                part = dict(e)
+                part["chunk_no"] = base
+                out.append(part)
+                continue
             if src == "email":
                 part = dict(e)
                 part["text"] = f"[{label}]\n{e.get('text') or ''}"
@@ -248,7 +346,15 @@ def _expand_parts(eps: list[dict]) -> list[dict]:
         for idx, piece in enumerate(pieces, 1):
             part = dict(e)
             part["text"] = f"[{label} · часть {idx} из {len(pieces)}]\n{piece}"
-            part["chunk_no"] = idx          # части одного письма — разные chunk_no
+            if src == "chat":
+                # chunk_no у чата обязан быть уникален в документе: doc_id здесь — название
+                # чата, а номер части 1…N повторялся у каждого эпизода, и дедупликация
+                # `(source, doc_id, chunk_no)` склеивала разные эпизоды (замер: 106 групп
+                # совпадений, 6272 лишних строк), а повторный ингест не мог ни заменить
+                # старую версию, ни честно пропустить уже вставленное.
+                part["chunk_no"] = base + idx
+            else:
+                part["chunk_no"] = idx          # части одного письма — разные chunk_no
             part["part_no"] = idx
             part["part_total"] = len(pieces)
             out.append(part)
@@ -309,18 +415,74 @@ def _embed(texts: list[str]) -> "np.ndarray":
     return embed.embed_texts_cached(texts)
 
 
-def build(verbose: bool = True) -> dict:
-    """Полная пересборка индекса под замком: вторая сборка одновременно невозможна."""
+def build(verbose: bool = True, atomic: bool = True) -> dict:
+    """Полная пересборка индекса под замком: вторая сборка одновременно невозможна.
+
+    Движок эмбеддингов — `embed.build_backend()` (по умолчанию api): сборка
+    считает тысячи векторов, локальная ONNX на CPU делает это в ~100 раз
+    медленнее. Явный `KB_EMBED` в окружении сильнее этого дефолта.
+
+    `atomic=True` — сборка идёт в `kb.build.sqlite` / `vectors.build.npy`, живой индекс
+    не трогается; подмена происходит только после проверки (`store.verify_build`).
+    Если сборку убьют посреди (таймаут, Ctrl-C, падение), рабочий корпус остаётся целым.
+    """
     with lockfile.index_lock("build"):
-        return _build_locked(verbose)
+        with embed.use_backend(embed.build_backend()):
+            if not atomic:
+                return _build_locked(verbose)
+            live_db, live_vec = config.DB_PATH, config.VEC_PATH
+            new_db = live_db.with_name(live_db.stem + ".build.sqlite")
+            new_vec = live_vec.with_name(live_vec.stem + ".build.npy")
+            for p in (new_db, Path(str(new_db) + "-wal"),
+                      Path(str(new_db) + "-shm"), new_vec):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            result: dict = {}
+            try:
+                # схема в собираемой базе + перенос кэша векторов из живой:
+                # emb_cache лежит внутри корпуса, и с пустым файлом сборка считала бы
+                # все векторы заново (замер: 33 920 вместо ~2 тыс. новых)
+                with store.staging_paths(new_db, new_vec):
+                    _warm = store.connect()
+                    try:
+                        copied = store.copy_table(live_db, new_db, "emb_cache")
+                    finally:
+                        _warm.close()
+                    if verbose and copied:
+                        print(f"  кэш векторов перенесён: {copied} записей")
+                    result = _build_locked(verbose)
+                ok, detail = store.verify_build(new_db, new_vec)
+                if not ok:
+                    result = {**(result or {}), "ok": False, "error": detail}
+                    if verbose:
+                        print(f"  сборка не прошла проверку: {detail} — живой индекс не тронут")
+                    return result
+                swapped, msg = store.promote_index(live_db, live_vec, new_db, new_vec)
+                result = {**(result or {}), "verified": detail, "swapped": swapped,
+                          "swap": msg}
+                if verbose:
+                    print(f"  проверка: {detail}; {msg}")
+                return result
+            except BaseException:
+                # сборка упала — живой индекс цел, временные файлы остаются для разбора
+                raise
 
 
 def _build_locked(verbose: bool = True) -> dict:
     t0 = time.time()
+    # единый построитель meta_json: ингест (add_source) и полная сборка обязаны
+    # писать одинаковый набор полей, иначе вложения, участники и ссылки
+    # появляются при докачке и исчезают после пересборки
+    from . import add_source as _as
+    embed.reset_stats()
     con = store.connect()
     store.reset(con)
     r = metadata.refs()
     if verbose:
+        print(f"  эмбеддинги: движок {embed.backend()} "
+              f"(обычная работа — {config.EMBED_BACKEND})")
         print(f"  справочники: ФР {r['fr_count']}, ФТ {r['ft_count']}, процессов {len(r['bp'])}")
 
     jobs = [
@@ -361,8 +523,12 @@ def _build_locked(verbose: bool = True) -> dict:
                             or _file_date(_MODEL_DIR / f"{doc_id}.docx") or _name_date(doc_id))
 
             enriched = _enrich(source, meta, text)
+            # text передаём обязательно: правило use_fr_refs («узнавать проект по кодам ФР
+            # из справочника») работает только по телу фрагмента. Без него метка ставилась
+            # лишь по имени файла/теме, и документы без метки проекта в названии уходили в «не определено».
             project = projects.project_for(
-                {**meta, "source": source, "doc_id": doc_id, "doc_title": doc_title}, source)
+                {**meta, "source": source, "doc_id": doc_id, "doc_title": doc_title,
+                 "text": text}, source)
             rows.append({
                 "source": source,
                 "doc_id": doc_id,
@@ -377,9 +543,9 @@ def _build_locked(verbose: bool = True) -> dict:
                 "search_lc": " ".join(filter(None, [
                     doc_title, enriched["bp_code"], enriched["bp_codes"],
                     enriched["bp_name"], ORIGIN.get(source, source), doc_id])).lower(),
-                "meta_json": json.dumps(
-                    {**meta, **({"date_from": doc_date} if doc_date else {}), "project": project},
-                    ensure_ascii=False),
+                "meta_json": _as.meta_of(
+                    meta, project,
+                    raw={**meta, **({"date_from": doc_date} if doc_date else {})}),
                 **enriched,
             })
             texts.append(text)
@@ -457,36 +623,17 @@ def _build_locked(verbose: bool = True) -> dict:
                     "search_lc": " ".join(filter(None, [
                         e.get("doc_title") or "", e.get("author") or "", origin,
                         e.get("bp_codes") or ""])).lower(),
-                    "meta_json": json.dumps({"doc_id": e.get("doc_id"),
-                                             "doc_title": e.get("doc_title"),
-                                             "subject": e.get("subject"),
-                                             "sender": e.get("sender"),
-                                             "sender_name": e.get("sender_name"),
-                                             "to": e.get("to"),
-                                             "cc": e.get("cc"),
-                                             "attachments": e.get("attachments"),
-                                             "project": e.get("project") or projects.project_for(e, src),
-                                             "folder": e.get("folder"),
-                                             "conversation_id": e.get("conversation_id"),
-                                             "forward_of": e.get("forward_of"),
-                                             "from": e.get("from_msg"),
-                                             "to_msg": e.get("to_msg"),
-                                             "date_from": (e.get("date_from")
-                                  or _name_date(e.get("doc_title") or e.get("file")
-                                                or e.get("doc_id") or "")),
-                                             "date_to": e.get("date_to"),
-                                             "url": e.get("url") or e.get("record_url"),
-                                             "participants": e.get("participants"),
-                                             "has_task": e.get("has_task"),
-                                             "acks": e.get("acks"),
-                                             "images": e.get("images"),
-                                             "messages": e.get("messages"),
-                                             "file": e.get("file"),
-                                             "sheet": e.get("sheet"),
-                                             "step": e.get("step"),
-                                             "part_no": e.get("part_no"),
-                                             "part_total": e.get("part_total")},
-                               ensure_ascii=False),
+                    "meta_json": _as.meta_of(
+                        e, e.get("project") or projects.project_for(e, src),
+                        # дата из имени файла — если у эпизода её нет
+                        date_from=(e.get("date_from")
+                                   or _name_date(e.get("doc_title") or e.get("file")
+                                                 or e.get("doc_id") or "")),
+                        date_to=e.get("date_to"),
+                        url=e.get("url") or e.get("record_url"),
+                        has_task=e.get("has_task"), acks=e.get("acks"),
+                        images=e.get("images"), messages=e.get("messages"),
+                        part_no=e.get("part_no"), part_total=e.get("part_total")),
                 })
                 vecs_kept.append(vec)
             keep_keys.update(embed._key(r["text"]) for r in rows)
@@ -523,7 +670,11 @@ def _build_locked(verbose: bool = True) -> dict:
             refs = t.get("msgs_ref")
             summary = _remap_msg_ids(summary, refs, id_map)
             people = ", ".join((t.get("participants") or [])[:6])
-            head = (f"[Цепочка писем · {t.get('msgs')} писем · "
+            # Первым в заголовке — дата ПОСЛЕДНЕГО письма цепочки: по ней сразу видно,
+            # насколько цепочка свежая, не вычитывая диапазон «начало — конец».
+            last = _ru_date(t.get("date_to") or t.get("date_from"))
+            head = ((f"[{last} · " if last else "[") +
+                    f"Цепочка писем · {t.get('msgs')} писем · "
                     f"{t.get('date_from')} — {t.get('date_to')}"
                     + (f" · участники: {people}" if people else "") + "]")
             pairs.append((t, f"{head}\n{summary}", "summary", None, 0))
@@ -564,19 +715,11 @@ def _build_locked(verbose: bool = True) -> dict:
                     "search_lc": " ".join(filter(None, [
                         str(t.get("subject") or ""), "почта цепочка резюме",
                         str(section or ""), str(t.get("conversation_id") or "")])).lower(),
-                    "meta_json": json.dumps({
-                        "conversation_id": t.get("conversation_id"),
-                        "parent_id": t.get("conversation_id"),
-                        "kind": kind,
-                        "section": section,
-                        "subject": t.get("subject"),
-                        "participants": t.get("participants"),
-                        "date_from": t.get("date_from"),
-                        "date_to": t.get("date_to"),
-                        "msgs": t.get("msgs"),
-                        "url": t.get("url"),
-                        "project": t.get("project"),
-                        "fingerprint": t.get("fingerprint")}, ensure_ascii=False),
+                    "meta_json": _as.meta_of(
+                        t, t.get("project"), kind=kind, section=section,
+                        parent_id=t.get("conversation_id"), msgs=t.get("msgs"),
+                        date_from=t.get("date_from"), date_to=t.get("date_to"),
+                        url=t.get("url"), fingerprint=t.get("fingerprint")),
                 })
                 tvecs_kept.append(vec)
             if rows:
@@ -627,10 +770,27 @@ def _build_locked(verbose: bool = True) -> dict:
     store.set_meta(con, built_at=time.strftime("%Y-%m-%dT%H:%M:%S"), chunks=total_rows,
                    vectors=int(matrix.shape[0]), dim=int(matrix.shape[1]),
                    embed_model=config.EMBED_MODEL, build_seconds=elapsed)
+    es = embed.stats()
+    if verbose:
+        # разбивка по движкам — главный ответ на вопрос «почему сборка шла N часов»
+        computed = es["vectors_api"] + es["vectors_local"]
+        print(f"  эмбеддинг: вычислено {computed}, из кэша {es['cached']} · "
+              f"api {es['vectors_api']} шт. за {es['seconds_api']:.0f} с · "
+              f"локально {es['vectors_local']} шт. за {es['seconds_local']:.0f} с · "
+              f"фолбэки api→local {es['fallback_local']}, local→api {es['fallback_api']}")
     result = {"chunks": total_rows, "dim": int(matrix.shape[1]), "seconds": elapsed,
               "db_mb": round(config.DB_PATH.stat().st_size / 1e6, 1),
               "vectors_mb": round(config.VEC_PATH.stat().st_size / 1e6, 1),
-              "cache_keys": len(keep_keys), "cache_gc": gc}
+              "cache_keys": len(keep_keys), "cache_gc": gc, "embed_stats": es}
+    # ручные метки проекта переживают пересборку: build строит meta_json заново,
+    # поэтому их надо наложить поверх последним шагом
+    try:
+        from . import overrides as _ov
+        applied = _ov.apply_all(con)
+        if verbose and applied:
+            print(f"  ручных меток проекта применено к {applied} фрагментам")
+    except Exception:                     # noqa: BLE001 — метки не должны ронять сборку
+        pass
     con.close()
     if verbose:
         print(f"  готово за {elapsed} с: {result['chunks']} чанков, "

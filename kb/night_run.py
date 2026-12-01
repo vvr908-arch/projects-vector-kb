@@ -44,9 +44,11 @@ from . import config, project_config
 
 BASE: Path = config.BASE
 DATA: Path = config.KB_DIR
-# массовая индексация: удалённые эмбеддинги (быстро); при недоступности провайдера
-# kb.embed сам досчитывает локальной bge-m3
-os.environ.setdefault("KB_EMBED", os.environ.get("KB_EMBED", "api"))
+# массовая индексация: по умолчанию API (≈30 текстов/с против ≈0.25 у локальной
+# ONNX на CPU); при недоступности провайдера kb.embed сам досчитывает локальной
+# bge-m3. Движок обычной работы (backend: auto → local) этим не затрагивается.
+if not (os.environ.get("KB_EMBED") or "").strip():
+    os.environ["KB_EMBED"] = config.EMBED_BUILD_BACKEND or "api"
 
 STATE = DATA / "night_state.json"
 LOCK = DATA / "night.lock"
@@ -74,7 +76,11 @@ DEFAULT_STEPS: list[dict] = [
     {"num": 4, "title": "Эпизоды",
      "cmd": ["{python}", "-m", "kb.make_episodes"], "quick_args": []},
     {"num": 5, "title": "Индекс",
-     "cmd": ["{python}", "-m", "kb.cli", "build"], "quick_args": []},
+     "cmd": ["{python}", "-m", "kb.cli", "build"], "quick_args": [], "retries": 2,
+     # полная пересборка на этом CPU (лемматизация ~37 тыс. фрагментов) идёт больше
+     # трёх часов: при таймауте 10800 с сборка убивалась на середине, и база оставалась
+     # с чанками без векторов (замер: 37 562 чанка против матрицы на 44 751 строка)
+     "timeout": 6 * 3600},
     {"num": 6, "title": "Поручения",
      "cmd": ["{python}", "-m", "kb.cli", "tasks", "--refresh"], "quick_args": []},
     {"num": 7, "title": "Статистика",
@@ -140,14 +146,27 @@ def run(cmd: list[str], cwd: Path, env: dict | None = None, fh=None,
         timeout: int = 3 * 3600) -> int:
     t0 = time.time()
     log("$ " + " ".join(str(c) for c in cmd), fh)
+    # Вывод шага — в UTF-8 независимо от кодовой страницы консоли: шаги печатают «↔», «→»
+    # и другие не-cp1251 символы, и на cp1251 print падал с UnicodeEncodeError — из-за
+    # этого шаги Telegram/встречи/почта завершались «код 1» за 0–17 с ещё до работы.
+    child_env = dict(env or os.environ)
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    child_env.setdefault("PYTHONUTF8", "1")
     try:
-        p = subprocess.run([str(c) for c in cmd], cwd=str(cwd), env=env,
-                           capture_output=True, text=True, timeout=timeout, errors="replace")
+        p = subprocess.run([str(c) for c in cmd], cwd=str(cwd), env=child_env,
+                           capture_output=True, text=True, timeout=timeout,
+                           encoding="utf-8", errors="replace")
     except FileNotFoundError as e:
         log(f"  ! интерпретатор не найден: {e}", fh)
         return 127
-    except subprocess.TimeoutExpired:
-        log(f"  ! таймаут шага ({timeout} с)", fh)
+    except subprocess.TimeoutExpired as e:
+        # при таймауте stdout терялся — печатаем хвост, иначе непонятно, на чём встало
+        tail = (e.output or b"")
+        if isinstance(tail, bytes):
+            tail = tail.decode("utf-8", "replace")
+        log(f"  ! таймаут шага ({timeout} с); последние строки:", fh)
+        for line in (tail or "").strip().splitlines()[-10:]:
+            log("  " + line, fh)
         return 124
     for line in (p.stdout or "").strip().splitlines()[-15:]:
         log("  " + line, fh)
@@ -266,7 +285,19 @@ def main() -> int:
                 if step.get("env"):
                     env = dict(os.environ, **{str(k): str(v) for k, v in step["env"].items()})
                 log(f"=== {num}/{len(steps)} {step.get('title')}", fh)
-                rc = run(cmd, cwd=BASE, env=env, fh=fh)
+                rc = run(cmd, cwd=BASE, env=env, fh=fh,
+                         timeout=int(step.get("timeout") or 3 * 3600))
+                # Аварийное завершение без traceback (код -1/0xFFFFFFFF) на этой
+                # машине наблюдалось у сборки дважды: процесс умирает извне, а
+                # сборка идемпотентна — повтор дешевле, чем ночь без индекса.
+                for attempt in range(int(step.get("retries") or 0)):
+                    if rc == 0:
+                        break
+                    log(f"  аварийное завершение (код {rc}) — повтор "
+                        f"{attempt + 1}/{int(step.get('retries') or 0)} через 15 с", fh)
+                    time.sleep(15)
+                    rc = run(cmd, cwd=BASE, env=env, fh=fh,
+                             timeout=int(step.get("timeout") or 3 * 3600))
                 if rc == 0:
                     write_state(last_ok=num)
                 else:

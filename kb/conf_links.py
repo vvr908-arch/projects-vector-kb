@@ -17,7 +17,7 @@ from pathlib import Path
 import requests
 import urllib3
 
-from . import project_config, store
+from . import links, project_config, store
 
 urllib3.disable_warnings()
 
@@ -31,7 +31,7 @@ NOISE = re.compile(r"протокол|испытан|тестирован|зам
 def session() -> requests.Session:
     from .ingest_confluence import auth_headers
     s = requests.Session()
-    s.verify = bool(_conf.get("verify_ssl", True))
+    s.verify = bool(_CONF.get("verify_ssl", True))
     s.headers.update(auth_headers(_CONF))
     return s
 
@@ -78,6 +78,32 @@ def find_page(s: requests.Session, code: str) -> dict | None:
     return best
 
 
+def main_attachment(s: requests.Session, page_id: str, page_url: str, code: str) -> dict | None:
+    """Главное вложение страницы ЧТЗ — документ, чьё имя начинается с «ЧТЗ».
+
+    Ссылка на страницу открывает просмотр страницы, а не документа; адрес вложения
+    `?preview=/<pageId>/<attachmentId>/<имя>` открывает сам docx. Если на странице
+    несколько ЧТЗ, приоритет — вложение, в имени которого есть код требования.
+    """
+    from .ingest_confluence import fetch_attachments
+    api = BASE + (_CONF.get("rest_prefix") or "/rest/api")
+    try:
+        atts = fetch_attachments(s, api, page_id)
+    except Exception:                        # noqa: BLE001 — без вложения остаётся страница
+        return None
+    docs = [a for a in atts
+            if str(a.get("title") or "").upper().startswith("ЧТЗ")
+            and re.search(r"\.(docx?|pdf)$", str(a.get("title") or ""), re.I)]
+    if not docs:
+        return None
+    exact = [a for a in docs if code.upper() in str(a["title"]).upper()]
+    chosen = (exact or docs)[0]
+    url = links.view_url(page_url, page_id, chosen.get("id"), str(chosen.get("title") or ""))
+    if not url:
+        return None
+    return {"url": url, "title": str(chosen.get("title") or "")}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="conf_links")
     ap.add_argument("--limit", type=int, default=0)
@@ -96,8 +122,12 @@ def main(argv=None) -> int:
         if not page:
             missing += 1
             continue
+        link, title = page["url"], page["title"]
+        att = main_attachment(s, page["id"], page["url"], code)
+        if att:
+            link, title = att["url"], att["title"]
         con.execute("INSERT OR REPLACE INTO doc_links VALUES (?,?,?,?)",
-                    (f"chtz:{code}", page["url"], page["title"], "chtz_page"))
+                    (f"chtz:{code}", link, title, "chtz_page"))
         found += 1
         print(f"{code}: {page['title'][:70]}")
         time.sleep(0.15)

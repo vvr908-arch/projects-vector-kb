@@ -12,3 +12,8 @@ __pycache__/
 *.sqlite
 *.npy
 night_run*.log
+sources.json
+bot_allow.json
+bot_autostart.vbs
+night_run.cmd
+kb/logs/

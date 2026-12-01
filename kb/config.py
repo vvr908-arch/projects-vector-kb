@@ -12,7 +12,8 @@
     KB_API_BASE        базовый URL OpenAI-совместимого API
     KB_API_KEY         ключ API
     KB_EMBED_MODEL     модель эмбеддингов
-    KB_EMBED           auto|local|api — движок эмбеддингов
+    KB_EMBED           auto|local|api — движок обычной работы (поиск, бот, TUI)
+    KB_EMBED_BUILD     api|local — движок сборки индекса (по умолчанию api)
 """
 from __future__ import annotations
 
@@ -20,6 +21,11 @@ import os
 import pathlib
 
 from . import project_config as _pc
+
+# Настройки из .env проекта (kb/.env) — в окружение, до чтения любых KB_*-переменных:
+# мастер первого запуска пишет туда модель, провайдера и ключ, и они должны
+# действовать одинаково в вебе, CLI и ночном прогоне.
+_pc.load_env()
 
 BASE: pathlib.Path = _pc.home()
 SCRIPTS: pathlib.Path = BASE / "scripts"
@@ -41,6 +47,10 @@ EMBED_MODEL: str = os.environ.get("KB_EMBED_MODEL") or _emb.get("model") or "bge
 EMBED_DIM: int = int(_emb.get("dim") or 1024)
 EMBED_BATCH: int = int(_emb.get("batch") or 32)
 EMBED_BACKEND: str = os.environ.get("KB_EMBED") or _emb.get("backend") or "auto"
+# Движок сборки индекса: массовая операция, поэтому по умолчанию провайдер
+# (~30 текстов/с против ~0.25 у локальной ONNX). Локальная остаётся фолбэком.
+EMBED_BUILD_BACKEND: str = (os.environ.get("KB_EMBED_BUILD")
+                            or _emb.get("build_backend") or "api")
 
 CHAT_MODEL: str = os.environ.get("KB_CHAT_MODEL") or _llm.get("chat_model") or ""
 ANSWER_MODEL: str = os.environ.get("KB_ANSWER_MODEL") or _llm.get("answer_model") or CHAT_MODEL
@@ -57,8 +67,15 @@ DEFAULT_PROJECT: str = os.environ.get("KB_PROJECT") or (_PROFILE.get("project") 
 _search = _PROFILE.get("search") or {}
 RRF_K: int = int(_search.get("rrf_k") or 60)
 TOP_K: int = int(_search.get("top_k") or 8)
+# глубина ленты для «искать далее»: сколько фрагментов ранжируется за один проход.
+# Фиксирована и не зависит от размера страницы — иначе «следующая страница» пересчитывала бы
+# голову выдачи и страницы не стыковались бы (замер: провал поиска из-за k*6 в пуле терминов).
+DEEP_POOL: int = int(_search.get("deep_pool") or 120)
 COS_THRESHOLD: float = float(_search.get("cos_threshold") or 0.45)
 COS_THRESHOLD_CODE: float = float(_search.get("cos_threshold_code") or 0.35)
+# порог для режима «шире»: ниже основной планки, чтобы добрать хвост и соседние фрагменты
+COS_THRESHOLD_WIDE: float = float(_search.get("cos_threshold_wide") or 0.35)
+COS_THRESHOLD_NEIGHBOUR: float = float(_search.get("cos_threshold_neighbour") or 0.30)
 
 
 def api_key() -> str:

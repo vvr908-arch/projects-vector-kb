@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import datetime
@@ -32,6 +33,146 @@ TC_RE = re.compile(r"\[(\d{2}:\d{2}:\d{2})(?:\.\d{3})?\s*-\s*(\d{2}:\d{2}:\d{2})
 HEAD_RE = re.compile(r"Начало встречи:\s*([\d\-: ]+).*?Длительность встречи:\s*([\d:]+)", re.S)
 FNAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})_(\d+)min_(\d+)p")
 CHUNK = int(_MEET.get("chunk_chars") or 1400)
+
+# --- даты встреч -------------------------------------------------------------
+# Имя файла расшифровки несёт ВРЕМЯ записи (08-28-23 = 08:28:23), а не дату:
+# дату встречи до появления файла в kb знало только исходное имя записи
+# («Встреча в Телемосте 15.10.26 08-28-23 — запись.webm»). Оно сохранилось в
+# манифестах _Сборка/*manifest*.json → их и читаем первым делом.
+_NAME_FULL_DATE_RE = re.compile(r"(?<!\d)(\d{4})[-_.](\d{2})[-_.](\d{2})(?!\d)")   # 2026-10-15
+_ANY_DATE_RE = re.compile(r"(?<!\d)(\d{2})[.\-/](\d{2})[.\-/](\d{2,4})(?!\d)")      # 15.10.26
+_DAY_TIME_RE = re.compile(r"^(\d{1,2})[-_](\d{2})[-_](\d{2})[-_](\d{2})")           # 16-13-04-48 = 16 + 13:04:48
+_DATE_DIR_RE = re.compile(r"(?:^|[^0-9])(\d{2})[-_.](\d{2})(?:[-_.](\d{2,4}))?(?![0-9])")
+_TAG_NOISE_RE = re.compile(r"(?:_(?:clean|part|full|diarize|v3|raw))+$", re.I)
+_MANIFEST_CACHE: dict[str, dict[str, str]] = {}
+
+
+def _iso(year: int, month: int, day: int) -> str | None:
+    if year < 100:
+        year += 2000
+    if not (2000 <= year <= 2035):      # 13-04-48 — это время, а не дата
+        return None
+    try:
+        return datetime(year, month, day).strftime("%Y-%m-%d")
+    except ValueError:      # 16-13-04 — тоже время: месяц 13 невозможен
+        return None
+
+
+def _date_from_text(text: str) -> str | None:
+    """Первая ВАЛИДНАЯ дата в строке (15.10.26, 2026-10-15); время датой не считается.
+
+    Перебираем все кандидаты: в «16-13-04-48» первые группы — время, и только
+    отбросив их по невозможному месяцу/году можно не принять мусор за дату.
+    """
+    for m in _NAME_FULL_DATE_RE.finditer(text or ""):
+        d = _iso(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if d:
+            return d
+    for m in _ANY_DATE_RE.finditer(text or ""):
+        d = _iso(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        if d:
+            return d
+    return None
+
+
+def _norm_tag(name: str) -> str:
+    """`16-13-04-48_part_clean.txt` → `16-13-04-48`: тег записи для сверки с манифестом."""
+    base = Path(str(name)).name
+    for ext in (".txt", ".json", ".webm", ".mp3"):
+        if base.lower().endswith(ext):
+            base = base[: -len(ext)]
+    return _TAG_NOISE_RE.sub("", base)
+
+
+def _manifest_dates(start: Path) -> dict[str, str]:
+    """tag → ISO-дата из ближайшего `_Сборка/*manifest*.json`.
+
+    Первоисточник даты: там лежат исходные имена записей вида
+    «Встреча в Телемосте 15.10.26 08-28-23 — запись.webm».
+    """
+    cache_key = str(start.parent if start.suffix else start)
+    if cache_key in _MANIFEST_CACHE:
+        return _MANIFEST_CACHE[cache_key]
+    out: dict[str, str] = {}
+    for parent in [start, *start.parents]:
+        box = parent / "_Сборка"
+        if not box.is_dir():
+            continue
+        for f in sorted(box.glob("*manifest*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            items = data if isinstance(data, list) else (data.get("items") or [])
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                tag = str(it.get("tag") or "").strip()
+                src = str(it.get("file") or it.get("source") or it.get("title") or "")
+                # дату берём только из ИМЕНИ записи: в путях встречается каталог
+                # проекта (`qa_15-10-26`) и он подсунул бы 15.10 файлам от 16.10
+                date = _date_from_text(Path(src.replace("\\", "/")).name)
+                if tag and date:
+                    out.setdefault(_norm_tag(tag), date)
+        break       # ближайшей папки _Сборка достаточно
+    _MANIFEST_CACHE[cache_key] = out
+    return out
+
+
+def _date_from_path(path: Path) -> str | None:
+    """Дата из каталогов пути: `qa_15-10-26`, `04_Встреча_16.10` (снизу вверх)."""
+    for part in reversed(path.parts[:-1]):
+        for m in _DATE_DIR_RE.finditer(part):
+            day, month, year = int(m.group(1)), int(m.group(2)), m.group(3)
+            if not year:                      # без года — предположить 2026 (год проекта)
+                year = "26"
+            d = _iso(int(year), month, day)
+            if d:
+                return d
+    return None
+
+
+def resolve_date(path: Path, manifest: dict[str, str] | None = None) -> tuple[str | None, str]:
+    """Дата встречи и источник, откуда она взята: manifest | filename | dir | mtime | missing.
+
+    mtime по умолчанию НЕ используется: файлы копируются и расшифровываются позже
+    встречи (на реальном прогоне mtime давал 16.10 для семи файлов встречи 15.10).
+    Включается явно: KB_MEETING_DATE_MTIME=1.
+    """
+    tag = _norm_tag(path.name)
+    if manifest and tag in manifest:
+        return manifest[tag], "manifest"
+
+    m = _NAME_FULL_DATE_RE.search(path.name)
+    if m:
+        d = _iso(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if d:
+            return d, "filename"
+
+    text_date = _date_from_text(path.name)
+    if text_date:
+        return text_date, "filename"
+
+    # день в имени, месяц/год — из каталога: `16-13-04-48` = 16 + 13:04:48
+    m = _DAY_TIME_RE.match(path.name)
+    if m:
+        dir_date = _date_from_path(path)
+        if dir_date:
+            day = int(m.group(1))
+            d = _iso(int(dir_date[:4]), int(dir_date[5:7]), day)
+            if d:
+                return d, "filename"
+
+    dir_date = _date_from_path(path)
+    if dir_date:
+        return dir_date, "dir"
+
+    if (os.environ.get("KB_MEETING_DATE_MTIME") or "").strip() in ("1", "true", "yes"):
+        try:
+            return datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d"), "mtime"
+        except OSError:
+            pass
+    return None, "missing"
 
 
 def chunk_segments(segments: list[tuple[str, str, str]], max_chars: int = CHUNK) -> list[dict]:
@@ -59,13 +200,17 @@ def from_segments_json(path: Path) -> list[dict]:
     rows = []
     for meeting_id, segs in data.items():
         m = FNAME_RE.search(meeting_id)
-        date = m.group(1) if m else None
+        if m:
+            date, date_source = m.group(1), "filename"
+        else:
+            date, date_source = resolve_date(Path(meeting_id), _manifest_dates(path))
         duration = f"{m.group(4)} мин" if m else None
         participants = f"{m.group(5)} участников" if m else None
         segments = [(s[0], s[1], s[2]) for s in segs if len(s) >= 3]
         for i, ch in enumerate(chunk_segments(segments)):
             rows.append({
-                "meeting_id": meeting_id, "date": date, "duration": duration,
+                "meeting_id": meeting_id, "date": date, "date_source": date_source,
+                "duration": duration,
                 "participants": participants, "start": ch["start"], "end": ch["end"],
                 "text": ch["text"], "source": "bitlink", "source_file": path.name,
                 "record_url": ROOM_URL, "chunk_no": i,
@@ -76,7 +221,10 @@ def from_segments_json(path: Path) -> list[dict]:
 def from_full_txt(path: Path) -> list[dict]:
     text = path.read_text(encoding="utf-8", errors="replace")
     head = HEAD_RE.search(text[:2000])
-    date = head.group(1).strip()[:10] if head else None
+    if head:
+        date, date_source = head.group(1).strip()[:10].replace("_", "-"), "header"
+    else:                       # шапки нет — дата из манифеста/имени/каталога
+        date, date_source = resolve_date(path, _manifest_dates(path))
     duration = head.group(2) if head else None
     segs = [(m.group(1), m.group(2), m.group(3)) for m in TC_RE.finditer(text)]
     if not segs:
@@ -84,9 +232,11 @@ def from_full_txt(path: Path) -> list[dict]:
     rows = []
     for i, ch in enumerate(chunk_segments(segs)):
         rows.append({
-            "meeting_id": path.stem.replace("_full", ""), "date": date, "duration": duration,
-            "participants": None, "start": ch["start"], "end": ch["end"], "text": ch["text"],
-            "source": "bitlink", "source_file": path.name, "record_url": ROOM_URL, "chunk_no": i,
+            "meeting_id": path.stem.replace("_full", ""), "date": date,
+            "date_source": date_source,
+            "duration": duration, "participants": None, "start": ch["start"], "end": ch["end"],
+            "text": ch["text"], "source": "bitlink", "source_file": path.name,
+            "record_url": ROOM_URL, "chunk_no": i,
         })
     return rows
 
@@ -96,13 +246,14 @@ def from_plain_txt(path: Path, source: str) -> list[dict]:
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) < 200:
         return []
-    m = re.search(r"(\d{4}[-_]\d{2}[-_]\d{2})", path.name)
-    date = m.group(1).replace("_", "-") if m else None
+    # дата: манифест → полная дата в имени → день в имени + каталог → каталог
+    date, date_source = resolve_date(path, _manifest_dates(path))
     rows = []
     for i in range(0, len(text), CHUNK):
         part = text[i:i + CHUNK]
         rows.append({
-            "meeting_id": path.stem, "date": date, "duration": None, "participants": None,
+            "meeting_id": path.stem, "date": date, "date_source": date_source,
+            "duration": None, "participants": None,
             "start": None, "end": None, "text": part, "source": source,
             "source_file": path.name, "record_url": None, "chunk_no": i // CHUNK,
         })
