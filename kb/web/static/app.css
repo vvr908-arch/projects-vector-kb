@@ -1,5 +1,6 @@
   *{box-sizing:border-box;margin:0;padding:0}
   :root{
+    color-scheme:light;
     --bg:#F1F1F4; --panel:#FFFFFF; --panel2:#FAFAFB; --panel3:#F2F2F5;
     --line:#E4E4E9; --line2:#D2D2D9; --text:#1A1A1A; --muted:#5F5F69; --muted2:#8A8A95;
     --accent:#E5006E; --accent-soft:#FCE7F1; --teal:#0E8E8E; --teal-soft:#E3F5F5;
@@ -8,6 +9,7 @@
     --tree-w:min(472px,42%);
   }
   [data-theme="dark"]{
+    color-scheme:dark;
     --bg:#101216; --panel:#171A20; --panel2:#1B1F26; --panel3:#22272F;
     --line:#282E38; --line2:#38404C; --text:#E9EAEE; --muted:#9AA2B1; --muted2:#79808D;
     --accent:#FF519E; --accent-soft:#2E1424; --teal:#4BC7C7; --teal-soft:#10282C;
@@ -221,6 +223,19 @@
   .searchbox input{border:0;background:transparent;outline:none;font:inherit;font-size:10.5px;color:var(--text);width:100%}
   .body{flex:1;min-height:0;display:flex;flex-direction:column}
   .scroll{overflow:auto;scrollbar-width:thin}
+  /* ---------- полосы прокрутки: свои, чтобы в тёмной теме не было светлых ---------- */
+  /* scrollbar-width/scrollbar-color — Firefox и новые Chromium; ::-webkit-* — WebKit/Blink. */
+  *{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px;
+    border:2px solid transparent;background-clip:content-box;min-height:28px}
+  ::-webkit-scrollbar-thumb:hover{background:var(--muted2);background-clip:content-box}
+  ::-webkit-scrollbar-thumb:active{background:var(--accent);background-clip:content-box}
+  ::-webkit-scrollbar-corner{background:transparent}
+  /* угол между полосами и место под них не должны давать светлую полосу */
+  [data-theme="dark"] ::-webkit-scrollbar-thumb{background:var(--line2)}
+  [data-theme="dark"] ::-webkit-scrollbar-thumb:hover{background:var(--muted2)}
   .tree{padding:3px 3px 6px;flex:1}
   .line{display:flex;align-items:center;gap:4px;height:23px;padding:0 4px;border-radius:3px;cursor:pointer;font-size:11px}
   .line:hover{background:var(--panel3)}
