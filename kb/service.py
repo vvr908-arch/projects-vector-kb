@@ -840,6 +840,16 @@ def _project_doc_counts(source: str, project: str | None) -> dict[str, int] | No
                 "SELECT json_extract(meta_json,'$.conversation_id') c, COUNT(*) n "
                 "FROM chunks WHERE source IN ('email','email_thread') "
                 "AND json_extract(meta_json,'$.project') = ? GROUP BY c", (project,)).fetchall()
+        elif source in ("pmi", "xlsx"):
+            # У ПМИ и Excel «документ» в дереве — книга, и ключ там имя файла
+            # (`meta_json.file`), а doc_id — хэш содержимого. Считать по doc_id значит
+            # получить ключи, которых в дереве нет: фильтр по проекту срезал ВСЁ,
+            # и раскрытый узел показывал «документов нет» при 449 документах в счётчике.
+            rows = con.execute(
+                "SELECT IFNULL(json_extract(meta_json,'$.file'), doc_id) f, COUNT(*) n "
+                "FROM chunks WHERE json_extract(meta_json,'$.project') = ? "
+                "  AND (source = ? OR source LIKE ?) GROUP BY f",
+                (project, source, source + ":%")).fetchall()
         else:
             rows = con.execute(
                 "SELECT doc_id, COUNT(*) n FROM chunks "
