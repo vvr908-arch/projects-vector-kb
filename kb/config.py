@@ -94,6 +94,30 @@ def api_key() -> str:
         f"(или {backup or 'KB_API_KEY'}) либо строку {primary}=... в {BASE}/.env")
 
 
+def write_if_changed(path, text: str, encoding: str = "utf-8") -> bool:
+    """Записать файл, только если содержимое реально изменилось.
+
+    mtime выгрузки — это признак свежести (`kb.health`) и сигнал «надо пересобирать
+    эпизоды». Ингест, который ничего не изменил, не должен касаться файла: иначе
+    ночная сборка запускается по изменению, которого не было. Возвращает True, если
+    файл перезаписан.
+    """
+    import pathlib as _pl
+
+    p = _pl.Path(path)
+    data = text.encode(encoding)
+    try:
+        if p.exists() and p.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, p)
+    return True
+
+
 def reload() -> None:
     """Перечитать профиль в живом процессе (после правки project.yaml)."""
     global _PROFILE, DEFAULT_PROJECT

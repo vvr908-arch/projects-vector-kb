@@ -17,3 +17,10 @@ bot_allow.json
 bot_autostart.vbs
 night_run.cmd
 kb/logs/
+# служебное локальной синхронизации
+.kb-sync-manifest.json
+kb/archive/
+kb/backup/
+kb/tools/
+*.vbs
+*.session

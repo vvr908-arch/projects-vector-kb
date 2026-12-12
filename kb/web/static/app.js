@@ -1,5 +1,5 @@
 // Каркас страницы: тема, проект, источники, состояние индекса.
-import { $, api, state, sourceLabel, nfmt, toast, ruDate, escapeHtml, el } from './util.js';
+import { $, api, qs, state, sourceLabel, nfmt, toast, ruDate, escapeHtml, el } from './util.js';
 import { initChat, applyMode } from './chat.js';
 import { initTree, renderTreePanel, activateTab } from './tree.js';
 import { initSources, openSourceDialog, loadRegistry, refreshSources } from './sources.js';
@@ -332,8 +332,11 @@ function initFilters() {
     state.project = e.target.value || null;
     toast('Проект: ' + (e.target.options[e.target.selectedIndex].textContent || '—'));
     // дерево строится по проекту: смена фильтра должна пересобрать и его,
-    // иначе слева метка проекта, а справа документы всех проектов
+    // иначе слева «метка проекта», а справа документы всех проектов
     document.dispatchEvent(new CustomEvent('kb:project-changed'));
+    // счётчики узлов тоже зависят от проекта — перечитываем их вместе с деревом,
+    // иначе узел показывает объём всего корпуса, а раскрывается в объём проекта
+    loadSources().catch(() => {});
   });
 
   $('#kSel').addEventListener('change', (e) => { state.k = Number(e.target.value) || 5; });
@@ -424,7 +427,9 @@ async function loadProjects() {
 }
 
 async function loadSources() {
-  const data = await api('/api/sources');
+  // проект передаётся: узел дерева и чип обязаны показывать столько, сколько лежит
+  // под ними при текущем отборе проекта (иначе «27 · 11 441» раскрывается в 23 · 4 456)
+  const data = await api('/api/sources?' + qs({ project: state.project || '' }));
   state.sources = data;
   state.selected = new Set(data.map((s) => s.source));
   chipsRender();

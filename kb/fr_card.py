@@ -50,13 +50,16 @@ def codes_in(text: str) -> list[str]:
 
 
 def _field(text: str, name: str) -> str:
-    """Значение поля из текста фрагмента вида «Поле: значение | Поле: значение».
+    """Значение поля из текста фрагмента вида «Поле: значение» — построчно или через « | ».
+
+    Запись реестра пишется полями с новой строки (без «|»), но старые фрагменты и
+    другие источники ещё держат « | » — принимаем оба разделителя.
 
     ВАЖНО: {{2,60}} в шаблоне — f-строка иначе превращает {2,60} в кортеж (2, 60)
     и регулярка молча ломается (значение уезжает до конца строки).
     """
-    m = re.search(rf"(?:^|\| |\. ){re.escape(name)}: (.*?)(?= \| [А-ЯЁ][^|:]{{2,60}}: |$)",
-                  text, re.S)
+    m = re.search(rf"(?:^|\| |\n|\. ){re.escape(name)}: (.*?)"
+                  rf"(?=(?: \| |\n)[А-ЯЁ][^|:\n]{{2,60}}: |\Z)", text, re.S)
     return (m.group(1) if m else "").strip()
 
 
@@ -65,8 +68,14 @@ def master_record(con, code: str) -> dict | None:
     base = code.split(".")[0]
     rows = con.execute(
         "SELECT id, doc_title, text, fr_codes, ft_codes, origin, meta_json FROM chunks "
-        "WHERE origin LIKE '%мастер%' AND (fr_codes LIKE ? OR ft_codes LIKE ? OR text LIKE ?) "
-        "ORDER BY CASE WHEN fr_codes LIKE ? THEN 0 ELSE 1 END, id",
+        "WHERE (source = 'master' OR origin LIKE '%мастер%') AND (fr_codes LIKE ? OR ft_codes LIKE ? OR text LIKE ?) "
+        # реестр ФР — первоисточник карточки; «Реестр отчетов»/«Реестр печатных форм»
+        # цепляются за тот же код (поле «Код ФТ (обследование)»), и раньше карточка ФР
+        # показывала запись чужого листа
+        "ORDER BY CASE WHEN doc_title LIKE '%Реестр ФР (новый)%' THEN 0 "
+        "WHEN doc_title LIKE '%Реестр ФР%' THEN 1 "
+        "WHEN doc_title LIKE '%Реестр%' THEN 3 ELSE 2 END, "
+        "CASE WHEN fr_codes LIKE ? THEN 0 ELSE 1 END, id",
         (f"%{base}%", f"%{base}%", f"%{code}%", f"%{base}%")).fetchall()
     for row in rows:
         text = row["text"] or ""
@@ -74,7 +83,7 @@ def master_record(con, code: str) -> dict | None:
         ft = _field(text, "Код ФТ") or row["ft_codes"] or ""
         if code not in {fr.strip().upper(), ft.strip().upper()} and code not in codes_in(text):
             continue
-        return {
+        rec = {
             "code": code,
             # id фрагмента реестра ФР: по нему карточка панели ведёт к самой записи
             # мастер-файла («показать в базе»), а не только к внешнему файлу
@@ -88,10 +97,109 @@ def master_record(con, code: str) -> dict | None:
             "prio": _field(text, "Приоритет"),
             "block": _field(text, "Раздел учета"),
             "object": _field(text, "Объект системы"),
-            "doc_title": row["doc_title"],
+            "formulation": (_field(text, "Первоначальное описание")
+                            or _field(text, "Описание бизнес-требования в ИТ-решении на обследовании")
+                            or _field(text, "Название ФР")),
+            "ta_comment": _field(text, "Комментарий с учетом замечаний ТА"),
+            "doc_title": re.sub(r"\s*\(часть \d+ из \d+\)$", "", row["doc_title"] or ""),
             "meta": _safe_json(row["meta_json"]),
         }
+        # фрагмент индекса режет ячейку до 700 символов — если упёрлись в предел,
+        # дотягиваем значения из первоисточника (открытие книги ≈10 с, поэтому
+        # только по факту обрезки, а не на каждый запрос карточки)
+        if any(len(rec.get(k) or "") >= 690 for k in ("formulation", "ta_comment", "concept")):
+            rec = _merge_file_values(rec, code)
+        return rec
+    # чанк не нашёлся (код мог остаться только в ячейке листа) — берём из файла целиком
+    return master_record_from_file(code)
+
+
+# ---------------------------------------------------------------- первоисточник
+_MASTER_ROWS: tuple[float, list[dict]] | None = None       # (mtime файла, строки листа)
+
+
+def _master_rows() -> list[dict]:
+    """Строки листа «Реестр ФР (новый)» прямо из мастер-файла, значения не обрезаны.
+
+    Фрагмент индекса режет ячейку до `master_value_chars` (700) — формулировка ФР и
+    комментарий ТА в карточке обрезались на полуслове. Карточка читает первоисточник;
+    кэш по mtime, чтобы открытие книги не повторялось на каждый запрос.
+    """
+    global _MASTER_ROWS
+    try:
+        from .ingest_master import master_path
+        path = master_path()
+    except Exception:
+        return []
+    if not path or not path.exists():
+        return []
+    mtime = path.stat().st_mtime
+    if _MASTER_ROWS and _MASTER_ROWS[0] == mtime:
+        return _MASTER_ROWS[1]
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(str(path), read_only=True, data_only=True)
+    except Exception:
+        return []
+    rows: list[dict] = []
+    try:
+        if "Реестр ФР (новый)" in wb.sheetnames:
+            it = wb["Реестр ФР (новый)"].iter_rows(values_only=True)
+            head = [str(h or "").strip() for h in next(it, [])]
+            for raw in it:
+                rec = {}
+                for i, name in enumerate(head):
+                    if not name:
+                        continue
+                    val = raw[i] if i < len(raw) else None
+                    rec[name] = " ".join(str(val).split()) if val is not None else ""
+                if any(rec.values()):
+                    rows.append(rec)
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+    _MASTER_ROWS = (mtime, rows)
+    return rows
+
+
+def _codes_of(value: str) -> set[str]:
+    return {norm_code(p) for p in re.split(r"[,;/]", value or "") if p.strip()}
+
+
+def master_record_from_file(code: str) -> dict | None:
+    """Запись реестра ФР из мастер-файла: полные значения ячеек, без id фрагмента."""
+    for row in _master_rows():
+        codes = _codes_of(row.get("Код ФР", "")) | _codes_of(row.get("Код ФТ", ""))
+        if code in codes or code.split(".")[0] in {c.split(".")[0] for c in codes}:
+            rec = {"code": code, "id": None,
+                   "fr": row.get("Код ФР", ""), "ft": row.get("Код ФТ", ""),
+                   "name": row.get("Наименование", ""),
+                   "concept": row.get("Концепция реализация", ""),
+                   "cls": row.get("Класс требования", ""),
+                   "chtz": row.get("ЧТЗ", ""), "prio": row.get("Приоритет", ""),
+                   "block": row.get("Раздел учета", ""), "object": row.get("Объект системы", ""),
+                   "formulation": (row.get("Первоначальное описание")
+                                   or row.get("Описание бизнес-требования в ИТ-решении на обследовании")),
+                   "ta_comment": row.get("Комментарий с учетом замечаний ТА", ""),
+                   "doc_title": "", "meta": {}, "from_file": True}
+            return rec
     return None
+
+
+def _merge_file_values(rec: dict, code: str) -> dict:
+    """Дополнить запись индекса полными значениями первоисточника (не обрезанными)."""
+    full = master_record_from_file(code)
+    if not full:
+        return rec
+    for key, src in (("name", "name"), ("concept", "concept"), ("cls", "cls"),
+                     ("chtz", "chtz"), ("prio", "prio"), ("block", "block"),
+                     ("object", "object"), ("formulation", "formulation"),
+                     ("ta_comment", "ta_comment"), ("fr", "fr"), ("ft", "ft")):
+        if full.get(src):
+            rec[key] = full[src]
+    return rec
 
 
 def _safe_json(raw) -> dict:
@@ -471,6 +579,15 @@ def _esc(value: str) -> str:
     return (value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _clip(text: str, limit: int = 1200) -> str:
+    """Обрезка длинного значения по границе слова: сообщение бота не должно рваться."""
+    t = (text or "").strip()
+    if len(t) <= limit:
+        return t
+    cut = t[:limit].rsplit(" ", 1)[0]
+    return cut + " …"
+
+
 def _html_link(title: str, url: str | None) -> str:
     if not url:
         return _esc(title)
@@ -503,6 +620,20 @@ def to_html(card: dict, master_path: str | None = None, max_discussions: int = 4
         lines.append(f"Мастер-файл: {_esc(MASTER_FILE)} → лист «Реестр ФР (новый)»"
                      + (f" ({_esc(master_path)})" if master_path else ""))
     text, url = verdict(card)
+    # ЧТЗ по ФР нет — показываем саму формулировку (как зафиксирована в мастер-файле)
+    # и комментарий с учётом замечаний ТА: иначе карточка отвечает «ЧТЗ не заведено»
+    # и не даёт понять, о каком требовании речь
+    if rec and text.startswith("не реализован"):
+        # «Первоначальное описание» заполнено не у всех записей: у части требований
+        # описание живёт в «Концепции реализации», и без подстановки карточка состояла
+        # бы из одного названия («Разработка ПФ»)
+        desc = rec.get("formulation") or rec.get("concept")
+        if desc:
+            label = ("Формулировка ФР (мастер-файл)" if rec.get("formulation")
+                     else "Описание ФР (мастер-файл, концепция реализации)")
+            lines.append(label + ": " + _esc(_clip(desc)))
+        if rec.get("ta_comment"):
+            lines.append("Комментарий с учётом замечаний ТА: " + _esc(_clip(rec["ta_comment"])))
     lines.append("ЧТЗ: " + (_html_link(text, url) if url else _esc(text)))
     card_id = card.get("chtz_card_id")
     if card_id:

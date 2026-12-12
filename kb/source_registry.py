@@ -35,7 +35,7 @@ SOURCES_DIR: Path = config.KB_DIR / "sources"
 
 # Системные источники индекса: их наполняют ночные ингесты, а не реестр.
 SYSTEM_SOURCES = {
-    "chtz", "pmi", "chat", "email", "email_thread", "meeting", "modeling",
+    "chtz", "pmi", "master", "chat", "email", "email_thread", "meeting", "modeling",
     "xlsx", "project", "doc", "docs", "confluence", "conf",
 }
 # Ключи загрузчиков add_source.KNOWN (см. add_source) — slug не должен с ними пересекаться.
@@ -406,7 +406,12 @@ def disk_files(item: dict) -> list[dict]:
 
 
 def db_stats() -> dict[str, dict]:
-    """Фрагменты и документы по источникам — из индекса (одна агрегация на все источники)."""
+    """Фрагменты и документы по источникам — из индекса (одна агрегация на все источники).
+
+    Ключ документа — то же выражение, что строит список дерева (см. `service.tree`):
+    у книг ПМИ/Excel документ — файл (`meta.file`), а не хэш содержимого в `doc_id`.
+    Иначе в таблице «Источники» у Excel стояло 449 документов, а в дереве — 143.
+    """
     from . import store
 
     if not config.DB_PATH.exists():
@@ -414,8 +419,12 @@ def db_stats() -> dict[str, dict]:
     con = store.connect()
     try:
         rows = con.execute(
-            "SELECT source, COUNT(*) chunks, COUNT(DISTINCT doc_id) docs FROM chunks "
-            "GROUP BY source").fetchall()
+            """SELECT source, COUNT(*) chunks,
+                      COUNT(DISTINCT CASE
+                        WHEN source IN ('pmi','xlsx','master')
+                          THEN IFNULL(json_extract(meta_json,'$.file'), doc_id)
+                        ELSE doc_id END) docs
+                 FROM chunks GROUP BY source""").fetchall()
     finally:
         con.close()
     return {r["source"]: {"chunks": r["chunks"], "docs": r["docs"]} for r in rows}
@@ -469,7 +478,19 @@ def overview() -> list[dict]:
             "kind": "system", "readonly": True, "chunks": st["chunks"], "docs": st["docs"],
             "subfilters": bool(sys_conf.get("show_subfilters", True)),
             "files_total": 0, "files_indexed": 0, "bytes": 0, "status": "system",
+            # страница-реестр Confluence — не отдельный корпус, а уровень внутри
+            # пространства (как в дереве): без этого в таблице рядом стояли
+            # «Confluence · PROJ 306 · 3 571» и 16 строк-реестров, и сумма
+            # «подчинённых» не сходилась с общим
+            "parent": (":".join(source.split(":")[:2])
+                       if source.count(":") >= 2 else ""),
         })
+    by_slug = {i["slug"]: i for i in out}
+    for item in out:
+        host = by_slug.get(item.get("parent") or "")
+        if host:
+            host["chunks"] += item["chunks"]
+            host["docs"] += item["docs"]
     return out
 
 

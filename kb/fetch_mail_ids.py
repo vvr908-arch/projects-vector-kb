@@ -5,7 +5,7 @@
 Полная перевыгрузка тел не нужна: берём только `message_id` + `id` через `.only()`.
 
 Запускать интерпретатором venv exchange-mcp (там exchangelib):
-  PYTHONPATH= C:/Users/<user>/AppData/Local/exchange-mcp/server/.venv/Scripts/python.exe \
+  PYTHONPATH= <venv-exchange-mcp>/Scripts/python.exe \
       python -m kb.fetch_mail_ids --since 2026-01-01 --out <data>/mail_ids.json
 
 Файл-результат: {"fetched": iso, "count": N, "ids": {"<message_id>": "<ItemId>"}}.

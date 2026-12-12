@@ -19,6 +19,7 @@ ORIGIN = {
     "chat": "Telegram",
     "confluence": "Confluence",
     "pmi": "ПМИ (сквозной пример)",
+    "master": "Мастер-файл (реестр ФР/ФТ, история)",
     "doc": "Документ",
     "xlsx": "Excel",
     "project": "Доработки проекта",
@@ -441,17 +442,22 @@ def build(verbose: bool = True, atomic: bool = True) -> dict:
                     pass
             result: dict = {}
             try:
-                # схема в собираемой базе + перенос кэша векторов из живой:
-                # emb_cache лежит внутри корпуса, и с пустым файлом сборка считала бы
-                # все векторы заново (замер: 33 920 вместо ~2 тыс. новых)
+                # схема в собираемой базе + перенос того, что НЕ выводится из корпуса:
+                # кэш векторов (иначе сборка считала бы все векторы заново — замер:
+                # 33 920 вместо ~2 тыс. новых), ссылки doc_links, исключения, метки, журналы.
+                # Без переноса эти таблицы остаются пустыми в собранной базе — так после
+                # сборки пропадали ссылки на первоисточники у всех фрагментов.
                 with store.staging_paths(new_db, new_vec):
                     _warm = store.connect()
                     try:
-                        copied = store.copy_table(live_db, new_db, "emb_cache")
+                        carried = {t: store.copy_table(live_db, new_db, t)
+                                   for t in store.CARRY_TABLES}
                     finally:
                         _warm.close()
-                    if verbose and copied:
-                        print(f"  кэш векторов перенесён: {copied} записей")
+                    if verbose:
+                        moved = ", ".join(f"{t} {n}" for t, n in carried.items() if n)
+                        if moved:
+                            print(f"  перенесено из живой базы: {moved}")
                     result = _build_locked(verbose)
                 ok, detail = store.verify_build(new_db, new_vec)
                 if not ok:
@@ -525,7 +531,7 @@ def _build_locked(verbose: bool = True) -> dict:
             enriched = _enrich(source, meta, text)
             # text передаём обязательно: правило use_fr_refs («узнавать проект по кодам ФР
             # из справочника») работает только по телу фрагмента. Без него метка ставилась
-            # лишь по имени файла/теме, и документы без метки проекта в названии уходили в «не определено».
+            # лишь по имени файла/теме, и документы без «метка проекта» в названии уходили в «не определено».
             project = projects.project_for(
                 {**meta, "source": source, "doc_id": doc_id, "doc_title": doc_title,
                  "text": text}, source)

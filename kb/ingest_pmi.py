@@ -196,9 +196,8 @@ def main(argv=None) -> int:
         return 1
     OUT.mkdir(parents=True, exist_ok=True)
     target = OUT / "pmi.jsonl"
-    with target.open("w", encoding="utf-8") as f:
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    config.write_if_changed(target, payload)
     chars = sum(len(r["text"]) for r in rows)
     sheets = sorted({r["sheet"] for r in rows})
     with_fr = sum(1 for r in rows if r["fr_codes"])

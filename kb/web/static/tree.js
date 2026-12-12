@@ -1,11 +1,12 @@
 // Правая панель: дерево «корпус → документ → фрагмент», карточка фрагмента,
 // вкладка источников, сворачивание и ресайз панели.
 import {
-  $, el, api, qs, state, sourceLabel, sourceShort, ruDate, nfmt, pct, toast, skeleton, escapeHtml
+  $, el, api, qs, state, sourceLabel, sourceShort, ruDate, nfmt, pct, toast, skeleton, escapeHtml,
+  highlightHtml
 } from './util.js';
 
 const ICONS = {
-  chtz: '§', pmi: '✓', confluence: '◎', chat: '◆', email: '✉',
+  chtz: '§', pmi: '✓', master: '★', confluence: '◎', chat: '◆', email: '✉',
   email_thread: '✉', meeting: '◉', xlsx: '▦', modeling: '◫', project: '◌'
 };
 
@@ -144,6 +145,9 @@ function renderChunkBody(d) {
 
   function paint(onlyName) {
     body.textContent = '';
+    // слова активного поиска/фильтра подсвечиваются и в полном тексте чанка —
+    // ровно то, что делает TUI при открытии фрагмента (reverse bold)
+    const hl = state.highlight || '';
     const lines = full.split('\n').filter((l) => l.trim());
     if (onlyName) {
       const safe = onlyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -153,11 +157,19 @@ function renderChunkBody(d) {
         body.appendChild(el('p', null, 'у этого участника реплик в фрагменте нет'));
         return;
       }
-      picked.forEach((l) => body.appendChild(el('p', null, l.trim())));
+      picked.forEach((l) => {
+        const p = el('p');
+        p.innerHTML = highlightHtml(l.trim(), hl);
+        body.appendChild(p);
+      });
       return;
     }
     if (d.speakers && d.speakers.length) {
-      lines.forEach((l) => body.appendChild(el('p', null, l.trim())));
+      lines.forEach((l) => {
+        const p = el('p');
+        p.innerHTML = highlightHtml(l.trim(), hl);
+        body.appendChild(p);
+      });
       return;
     }
     // Документы, письма, ПМИ: каждая строка значима (в ПМИ «Факт: значение»),
@@ -165,7 +177,7 @@ function renderChunkBody(d) {
     // которого браузер схлопывал переносы в пробелы — фрагмент читался «одной
     // строкой» (так выглядел чанк 32551). Показываем как есть, с pre-wrap.
     const pre = el('div', 'pre');
-    pre.textContent = full.trim();
+    pre.innerHTML = highlightHtml(full.trim(), hl);
     body.appendChild(pre);
   }
 
@@ -573,9 +585,13 @@ function renderConfSections(source, host, docs) {
     });
     cur.docs.push(d);
   });
-  const countPages = (n) => n.docs.length +
-    Array.from(n.kids.values()).reduce((s, x) => s + countPages(x), 0) +
-    Array.from(n.kids.keys()).filter((k) => covers.has((k || '').trim().toLowerCase())).length;
+  // Счётчик раздела = страницы поддерева + обложки подразделов + собственная обложка.
+  // Своя обложка раньше не считалась нигде: у раздела верхнего уровня её не
+  // прибавлял родитель (у корня нет строки-счётчика), и сумма разделов не сходилась
+  // со счётчиком пространства (304 + 14 корневых против 322).
+  const countPages = (n, ownName) => n.docs.length +
+    (ownName && covers.has((ownName || '').trim().toLowerCase()) ? 1 : 0) +
+    Array.from(n.kids.entries()).reduce((s, [k, x]) => s + countPages(x, k), 0);
   const walk = (node, hostEl, prefix = []) => {
     Array.from(node.kids.keys()).sort((a, b) => a.localeCompare(b, 'ru')).forEach((name) => {
       const child = node.kids.get(name);
@@ -587,7 +603,7 @@ function renderConfSections(source, host, docs) {
       const line = el('div', 'line');
       line.innerHTML = `<span class="caret">▾</span><span class="ico">🗂</span>` +
         `<span class="nm" title="${escapeHtml(name)}">${escapeHtml(name)}</span>` +
-        `<span class="cnt">${nfmt(countPages(child))}</span>`;
+        `<span class="cnt">${nfmt(countPages(child, name))}</span>`;
       // раздел (и все его подразделы) можно исключить целиком — ключ это полный путь;
       // если скрыт родитель, кнопка предлагает включить этот подраздел точечно
       const inherited = prefixHidden(path.slice(0, -1), source);
@@ -724,6 +740,16 @@ function renderTree() {
   });
 }
 
+// раскрыть свёрнутые узлы-предки (раздел Confluence, лист книги, документ),
+// не заходя выше `stop`: у невидимого узла rect нулевой и scrollIntoView не работает
+function expandAncestors(node, stop) {
+  let p = node.parentElement;
+  while (p && p !== stop) {
+    if (p.classList && p.classList.contains('node')) p.classList.remove('closed');
+    p = p.parentElement;
+  }
+}
+
 // «Показать в дереве» из ленты: раскрыть корпус, документ, фрагмент
 export async function reveal(hit) {
   if (!hit || hit.source == null) return;
@@ -731,30 +757,33 @@ export async function reveal(hit) {
   treeQ = '';
   $('#treeQ').value = '';
   renderTree();
-  // «Цепочки писем» больше не отдельный корпус: их фрагменты живут внутри «Почты»,
-  // в узле своей цепочки, поэтому корпус-цель для них — email
-  const target = hit.source === 'email_thread' ? 'email' : hit.source;
+  // Где фрагмент живёт в дереве, знает сервер (/api/locate): у почты узел — цепочка
+  // писем, у книг (ПМИ, Excel, «Мастер-файл») — файл, а doc_id фрагмента там ключ листа,
+  // у страницы-под-источника Confluence — пространство. Клиент эти правила не повторяет.
+  let loc = null;
+  try {
+    loc = await api('/api/locate?' + qs({ id: hit.id }));
+  } catch (e) { loc = null; }
+  const target = loc ? loc.tree_source : (hit.source === 'email_thread' ? 'email' : hit.source);
   const corpus = document.querySelector(`#tab-tree .node[data-source="${CSS.escape(target)}"]`);
   if (!corpus) return;
   corpus.classList.remove('closed');
   state.treeSource = target;
   await loadDocs(corpus, state.sources.find((s) => s.source === target) || { source: target, docs: 0, chunks: 0 });
 
-  // у книг (ПМИ, Excel) документ в дереве — это файл, а не doc_id-хэш строки листа;
-  // у почты узел дерева — цепочка писем, поэтому message_id переводим в conversation_id
-  let docKey = hit.file || hit.doc_id;
-  if (!hit.file && hit.source === 'email') {
-    try {
-      const d = await api('/api/doc?' + qs({ source: 'email', doc_id: hit.doc_id }));
-      if (d && d.doc_id) docKey = d.doc_id;
-    } catch (e) { /* без перевода останется message_id */ }
-  }
+  let docKey = loc ? loc.doc_id : (hit.file || hit.doc_id);
   let docEl = corpus.querySelector(`.node[data-doc="${CSS.escape(String(docKey))}"]`);
   if (!docEl) {
     // один запрос вместо перебора страниц: сервер отдаёт страницу с нужным документом
     const src = state.sources.find((s) => s.source === target) || { source: target, docs: 0, chunks: 0 };
     try {
       const page = await api('/api/tree?' + qs({ source: target, limit: 100, doc_id: docKey }));
+      // found:false — ключ не из этого дерева; кэш и список документов корпуса НЕ трогаем,
+      // иначе пустая страница затирала уже отрисованный (правильный) список
+      if (page.found === false) {
+        toast('Документ не найден в дереве');
+        return;
+      }
       docCache.set(target, { items: page.items, total: page.total, offset: page.offset, hasMore: page.has_more });
       renderDocs(corpus, src, docCache.get(target));
       docEl = corpus.querySelector(`.node[data-doc="${CSS.escape(String(docKey))}"]`);
@@ -765,12 +794,20 @@ export async function reveal(hit) {
   }
   if (!docEl) { toast('Документ не найден в дереве'); return; }
   docEl.classList.remove('closed');
+  // страница Confluence лежит внутри свёрнутого раздела, книга — внутри корпуса:
+  // без раскрытия предков узел есть в DOM, но невидим (rect нулевой)
+  expandAncestors(docEl, corpus);
   await loadChunks(docEl);
   let chunkEl = docEl.querySelector(`.line.chunk[data-id="${hit.id}"]`);
   if (!chunkEl) {
     // фрагмент внутри листа книги — раскрываем группы, чтобы он появился в DOM
     docEl.querySelectorAll('.node[data-group]').forEach((g) => g.classList.remove('closed'));
     chunkEl = docEl.querySelector(`.line.chunk[data-id="${hit.id}"]`);
+  }
+  if (chunkEl) {
+    // лист (группа) может быть свёрнут, хотя строка уже в DOM: rect нулевой и прокрутка
+    // к невидимому узлу не срабатывает — раскрываем предков найденного фрагмента
+    expandAncestors(chunkEl, docEl);
   }
   document.querySelectorAll('.line.chunk').forEach((l) => l.classList.remove('sel'));
   if (chunkEl) {
@@ -829,27 +866,52 @@ function bWhen(it) {
   return t ? `${d} ${t}` : d;
 }
 
-function addBrowseItem(it) {
+function addBrowseItem(it, query) {
   const row = el('div', 'bitem');
   row.dataset.id = it.id;
+  row.tabIndex = -1;
   const head = el('div', 'bhead');
   head.innerHTML = `<span class="bwhen">${escapeHtml(bWhen(it))}</span>` +
     `<span class="bsrc">${escapeHtml(sourceLabel(it.source))}</span>` +
     `<span class="btitle" title="${escapeHtml(it.title || '')}">${escapeHtml(it.title || '')}</span>` +
     `<span class="bchars">${nfmt(it.chars)}</span>`;
-  const snip = el('div', 'bsnip', it.snippet || '');
+  // отбор по тексту подсвечивается в сниппете: тот же приём, что в выдаче и в TUI
+  const snip = el('div', 'bsnip');
+  snip.innerHTML = highlightHtml(it.snippet || '', query);
   row.appendChild(head);
   row.appendChild(snip);
-  row.onclick = () => {
-    document.querySelectorAll('#bList .bitem').forEach((x) => x.classList.remove('picked'));
-    row.classList.add('picked');
-    openChunk(it.id);
-  };
+  row.onclick = () => pickBrowse(row);
   $('#bList').appendChild(row);
+}
+
+// ------------------------------------------------- навигация по ленте стрелками
+// Список ленты — это найденные фрагменты, и ↑/↓ должны перебирать ИХ, а не крутить
+// полосу прокрутки панели. Активная строка помечается .picked, фрагмент сразу
+// открывается в нижней панели — так выдача просматривается без мыши.
+function browseItems() {
+  return Array.from(document.querySelectorAll('#bList .bitem'));
+}
+
+function browseVisible() {
+  const tab = $('#tab-browse');
+  return Boolean(tab) && tab.style.display !== 'none';
+}
+
+function pickBrowse(row) {
+  if (!row) return;
+  document.querySelectorAll('#bList .bitem').forEach((x) => x.classList.remove('picked'));
+  row.classList.add('picked');
+  row.tabIndex = -1;
+  // фокус на строке: дальше ↑/↓ перебирают фрагменты, а не прокручивают панель
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: 'nearest' });
+  openChunk(Number(row.dataset.id));
 }
 
 async function loadBrowse(reset = true) {
   const list = $('#bList');
+  const filter = $('#bQ').value.trim();     // отбор по тексту: им же подсвечиваем совпадения
+  state.highlight = filter;
   if (reset) {
     bState.offset = 0;
     list.innerHTML = '';
@@ -860,7 +922,7 @@ async function loadBrowse(reset = true) {
     if (reset) list.innerHTML = '';
     bState.total = data.total;
     bState.offset += data.items.length;
-    data.items.forEach(addBrowseItem);
+    data.items.forEach((it) => addBrowseItem(it, filter));
     if (!bState.offset) list.appendChild(el('div', 'loading', 'по такому отбору фрагментов нет'));
     $('#bStat').textContent = `найдено ${nfmt(data.total)} · показано ${nfmt(bState.offset)}`;
     const more = $('#bMore');
@@ -1040,6 +1102,27 @@ export function initTree() {
       e.preventDefault();
       isCollapsed() ? expand('') : collapse();
       return;
+    }
+    // Лента: ↑/↓ листают найденные фрагменты по списку (а не полосу прокрутки панели).
+    // В полях ввода стрелки остаются стрелками — там они двигают курсор.
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      const t = e.target;
+      const editing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' ||
+                            t.tagName === 'SELECT' || t.isContentEditable);
+      if (!editing && !isCollapsed() && browseVisible()) {
+        const items = browseItems();
+        if (items.length) {
+          const dir = e.key === 'ArrowDown' ? 1 : -1;
+          let i = items.findIndex((x) => x.classList.contains('picked'));
+          // без активной строки ↓ берёт первую, ↑ — последнюю
+          const next = i < 0 ? items[dir > 0 ? 0 : items.length - 1] : items[i + dir];
+          if (next) {
+            e.preventDefault();
+            pickBrowse(next);
+            return;
+          }
+        }
+      }
     }
     if (!detailOpen) return;
     if (e.altKey && e.key === 'ArrowLeft' && dNeighbors.prev) {

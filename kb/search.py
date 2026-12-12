@@ -44,8 +44,8 @@ def _source_clause(source) -> tuple[str, list]:
             # резюме цепочек, и найденный разговор выглядел половинчатым.
             parts.append("source = ?")
             params.append("email_thread")
-        # иерархия источников: `confluence` → все `confluence:*`, `confluence:NTZTempoERP`
-        # → пространство И его под-источники (страницы-реестры `confluence:NTZ:pageid`).
+        # иерархия источников: `confluence` → все `confluence:*`, `confluence:PROJ`
+        # → пространство И его под-источники (страницы-реестры `confluence:PROJ:pageid`).
         # Без этого срез/чип пространства не находил чанки вынесенных реестров.
         for value in exact:
             parts.append("source LIKE ? ESCAPE '\\'")
@@ -324,6 +324,17 @@ def _is_substantive(text: str, has_attachments: bool = False) -> bool:
     if has_attachments:
         return True
     rows = sum(1 for ln in body.splitlines() if "|" in ln and len(ln.strip()) > 12)
+    # листы Excel/мастер-файла пишутся позиционными рядами без «|» (ячейка — с новой
+    # строки, запись — через пустую): считаем такие строки строками таблицы, иначе
+    # фрагмент реестра выглядел «шляпой» и проигрывал соседям при схлопывании
+    marker = body.find("Строки:")
+    if marker != -1:
+        rows = max(rows, sum(1 for ln in body[marker + 7:].splitlines()
+                             if len(ln.strip()) > 2 and ln.strip() != "—"))
+    # запись реестра ФР и прочие «полевые» фрагменты Excel/мастер-файла идут без «|»:
+    # строки вида «Концепция реализация: …» тоже считаем строками таблицы
+    rows = max(rows, sum(1 for ln in body.splitlines()
+                         if re.match(r"^[А-ЯЁA-Z][^:\n]{2,60}: \S", ln.strip())))
     n = len(body.strip())
     if rows >= 5 or (rows >= 3 and n >= 400):
         return True
@@ -556,7 +567,7 @@ def attachment_matches(con, text: str, limit: int = 200) -> list[int]:
     Канал включается только когда запрос похож на имя файла: есть расширение
     (`.xlsx`, `.docx`, …) или нормализованная строка не короче 10 символов. Иначе
     любой запрос «ПМИ …» тянул бы все письма с вложениями по подстроке в имени —
-    «пми v4» совпадает с «нтз пми v4 xlsx», и выдача среза почты размывалась бы.
+    «пми v4» совпадает с «пми v4 xlsx», и выдача среза почты размывалась бы.
     """
     norm = store.norm_attachment(text)
     if not norm:

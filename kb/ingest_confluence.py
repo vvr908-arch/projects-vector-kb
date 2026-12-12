@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -366,7 +367,8 @@ def _legacy_token(conf: dict) -> str:
           f"[Runtime.InteropServices.Marshal]::PtrToStringAuto("
           f"[Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))")
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                         capture_output=True, text=True, timeout=60)
+                         capture_output=True, text=True, timeout=60,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return (out.stdout or "").strip()
 
 
@@ -440,6 +442,27 @@ def fetch_attachments(s: requests.Session, api: str, page_id: str) -> list[dict]
     return out
 
 
+def _attachments_payload(s: requests.Session, api: str, base: str, pid: str,
+                         page_webui: str = "") -> list[dict]:
+    """Вложения страницы в виде записей выгрузки (ссылка — на просмотр, не на скачивание)."""
+    page_url = base + (page_webui or "")
+    out: list[dict] = []
+    for a in fetch_attachments(s, api, pid):
+        ext = a.get("extensions") or {}
+        download = ((a.get("_links") or {}).get("download") or "")
+        download_url = (base + download) if download else None
+        out.append({
+            "title": a.get("title"),
+            "size": ext.get("fileSize"),
+            "media_type": ext.get("mediaType"),
+            "url": (links.view_url(page_url, pid, a.get("id"), a.get("title"))
+                    or download_url),
+            "download_url": download_url,
+            "attachment_id": a.get("id"),
+        })
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ingest_confluence")
     ap.add_argument("--limit", type=int, default=0, help="страниц на пространство (0 — все)")
@@ -463,6 +486,7 @@ def main(argv=None) -> int:
     out_dir = Path(args.out_dir) if args.out_dir else config.RAW_DIR / "confluence"
     out_dir.mkdir(parents=True, exist_ok=True)
     written_total = 0
+    fetched_total = 0
 
     for space in spaces:
         pages = fetch_space(s, api, space, args.limit)
@@ -472,27 +496,38 @@ def main(argv=None) -> int:
         before = len(stored)
         space_name_fallback = str(conf.get("space_name") or space)
         written = 0
+        unchanged = 0
+        attachments_only = 0
         for p in pages:
             pid = p["id"]
             html = ((p.get("body") or {}).get("storage") or {}).get("value") or ""
-            # адрес самой страницы нужен и для вложений: ссылка на файл ведёт в просмотр
-            # (`?preview=/<pageId>/<attachmentId>/<имя>`), а не на скачивание
-            page_url = base + ((p.get("_links") or {}).get("webui") or "")
+            ver = (p.get("version") or {}).get("number")
+            html_sha = hashlib.sha256(html.encode("utf-8")).hexdigest()
+            old = stored.get(str(pid))
+            # Неизменную страницу не разбираем заново: версия и хэш storage-разметки
+            # совпали — значит текст, таблицы и предки те же, и пересчёт plain/tables
+            # (самая дорогая часть шага) ничего не даёт. Вложения сравниваем отдельно:
+            # они меняются без инкремента версии страницы.
+            if (old and old.get("html_sha256") == html_sha
+                    and old.get("version") == ver):
+                atts_new = []
+                try:
+                    atts_new = _attachments_payload(
+                        s, api, base, pid, ((p.get("_links") or {}).get("webui") or ""))
+                except Exception as e:
+                    print(f"  вложения {pid}: {type(e).__name__}: {e}", flush=True)
+                    continue                     # старая запись целее, чем без вложений
+                if atts_new == (old.get("attachments") or []):
+                    unchanged += 1
+                    continue
+                stored[str(pid)] = dict(old, attachments=atts_new)
+                attachments_only += 1
+                written += 1
+                continue
             atts = []
             try:
-                for a in fetch_attachments(s, api, pid):
-                    ext = a.get("extensions") or {}
-                    download = ((a.get("_links") or {}).get("download") or "")
-                    download_url = (base + download) if download else None
-                    atts.append({
-                        "title": a.get("title"),
-                        "size": ext.get("fileSize"),
-                        "media_type": ext.get("mediaType"),
-                        "url": (links.view_url(page_url, pid, a.get("id"), a.get("title"))
-                                or download_url),
-                        "download_url": download_url,
-                        "attachment_id": a.get("id"),
-                    })
+                atts = _attachments_payload(s, api, base, pid,
+                                            ((p.get("_links") or {}).get("webui") or ""))
             except Exception as e:
                 print(f"  вложения {pid}: {type(e).__name__}: {e}", flush=True)
 
@@ -509,6 +544,9 @@ def main(argv=None) -> int:
                 "url": base + ((p.get("_links") or {}).get("webui") or ""),
                 "version": (p.get("version") or {}).get("number"),
                 "updated": (p.get("version") or {}).get("when"),
+                # хэш исходной storage-разметки: по нему следующий прогон отличает
+                # неизменную страницу от изменённой, не полагаясь только на номер версии
+                "html_sha256": html_sha,
                 "author": ((p.get("version") or {}).get("by") or {}).get("displayName"),
                 "parent_id": (anc[-1].get("id") if anc else None),
                 "depth": len(anc),
@@ -527,15 +565,25 @@ def main(argv=None) -> int:
             if written % 50 == 0:
                 _write_jsonl(out_path, stored)      # сброс на диск: обрыв не съест прогресс
                 print(f"  {written} страниц...", flush=True)
-        _write_jsonl(out_path, stored)
+        # Файл трогаем только когда есть что записать: mtime выгрузки — это признак
+        # свежести для `kb.health`, и лишняя перезапись при неизменном пространстве
+        # поднимает ложный FAIL «эпизоды старее выгрузки».
+        if written or len(stored) != before:
+            _write_jsonl(out_path, stored)
+        else:
+            print(f"[{space}] файл не изменён — mtime оставлен прежним", flush=True)
 
         size = out_path.stat().st_size if out_path.exists() else 0
-        print(f"[{space}] обновлено {written} из выгрузки, в файле {len(stored)} "
-              f"(было {before}) -> {out_path} ({size / 1e6:.1f} МБ)", flush=True)
+        print(f"[{space}] изменено {written} (из них только вложения: {attachments_only}), "
+              f"без изменений {unchanged}, в файле {len(stored)} (было {before}) "
+              f"-> {out_path} ({size / 1e6:.1f} МБ)", flush=True)
         written_total += written
+        fetched_total += len(pages)
 
-    if not written_total:
-        print("ничего не записано: проверьте space, права токена и base_url", file=sys.stderr)
+    # «ничего не записано» — признак сломанного доступа, а не того, что страницы не
+    # менялись: при неизменном пространстве written_total честно равен нулю.
+    if not fetched_total:
+        print("ничего не получено: проверьте space, права токена и base_url", file=sys.stderr)
         return 1
     return 0
 

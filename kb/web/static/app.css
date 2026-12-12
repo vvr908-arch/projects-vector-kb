@@ -138,6 +138,8 @@
   .hits{display:flex;flex-direction:column;gap:5px}
   .hit{border:1px solid var(--line);border-radius:5px;padding:6px 8px;background:var(--panel);transition:.1s}
   .hit:hover{border-color:color-mix(in srgb,var(--accent) 38%,transparent)}
+  /* фокус после поиска стоит на первом найденном фрагменте — подсвечиваем его рамкой */
+  .hit:focus{outline:none;border-color:color-mix(in srgb,var(--accent) 55%,transparent)}
   .hit-h{display:flex;align-items:center;gap:6px;min-width:0}
   .hit-n{font-family:var(--mono);font-size:9px;color:#fff;background:var(--violet);border-radius:2px;
          width:14px;height:14px;display:grid;place-items:center;flex:0 0 14px}
@@ -179,6 +181,8 @@
   .view-fr .fr-head{font-size:12px}
   .view-fr .fr-head b{color:var(--accent)}
   .view-fr .fr-meta{font-size:10.5px;color:var(--muted)}
+  .view-fr .fr-desc{font-size:11px;line-height:1.45;margin-top:2px}
+  .view-fr .fr-desc .k{color:var(--muted)}
   .view-fr .fr-verdict{margin-top:2px}
   .view-fr .fr-jump{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
   .view-fr .fr-sec{margin-top:6px;font-size:10px;text-transform:uppercase;letter-spacing:.04em;
@@ -306,6 +310,8 @@
   .bitem{flex:0 0 auto;padding:4px 8px;border-bottom:1px solid var(--line);cursor:pointer}
   .bitem:hover{background:var(--panel2)}
   .bitem.picked{background:var(--panel3);box-shadow:inset 2px 0 0 var(--accent)}
+  /* фокус программный (стрелки листают ленту) — рамка браузера тут лишняя */
+  .bitem:focus{outline:none}
   .bhead{display:flex;gap:5px;align-items:baseline;font-size:9.5px;color:var(--muted2)}
   .bwhen{flex:0 0 74px;font-variant-numeric:tabular-nums}
   .bsrc{flex:0 0 auto;color:var(--teal)}
@@ -322,8 +328,11 @@
   .dresizer:hover{background:var(--accent);opacity:.4}
   .dresizer.hidden{display:none}
   .dhead{height:30px;flex:0 0 30px;display:flex;align-items:center;gap:5px;padding:0 8px;border-bottom:1px solid var(--line)}
-  .dhead .ttl{font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .dhead .x{margin-left:auto}
+  .dhead .ttl{font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .dhead .mini{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  /* листание ‹ n/n › прижато вправо, вплотную к кнопке ✕ */
+  .dhead .dnav{margin-left:auto;flex:0 0 auto}
+  .dhead .x{margin-left:0}
   .dbody{padding:7px 9px;overflow:auto;font-size:11px;line-height:1.42;
          flex:1 1 auto;min-height:0}
   .dsec{background:var(--teal-soft);color:var(--teal);border-radius:3px;padding:4px 7px;font-size:10px;
@@ -460,6 +469,9 @@
   .sc-meta{font-size:10px;color:var(--muted2);margin-top:4px}
   .sc-acts{display:flex;gap:4px;margin-top:6px;flex-wrap:wrap}
   .table.sys{margin:0 8px;border-top:1px solid var(--line)}
+  /* подчинённый корпус (страница-реестр Confluence) — уровень внутри пространства */
+  .table.sys .tr.sub{color:var(--muted)}
+  .table.sys .tr.sub>span:first-child{font-size:9.5px}
 
   /* диалоги */
   .overlay{position:fixed;inset:0;background:rgba(15,15,22,.42);display:flex;align-items:center;
@@ -607,3 +619,11 @@
                     transition:.12s}
   .feed-foot button:hover{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
   .hit-spk a{color:var(--accent);text-decoration:none;border-bottom:1px dotted currentColor}
+
+  /* подсветка слов запроса в тексте фрагмента (веб-аналог reverse bold из TUI).
+     Фон — акцентная заливка вполсилы: видно и в светлой, и в тёмной теме,
+     текст остаётся читаемым (mark по умолчанию даёт жёлтый и чёрный шрифт). */
+  mark.hl{background:color-mix(in srgb,var(--accent) 26%,transparent);
+          color:inherit;border-radius:2px;padding:0 1px;
+          box-shadow:inset 0 -1px 0 color-mix(in srgb,var(--accent) 55%,transparent)}
+  .chunktext mark.hl,.hit-snip mark.hl,.bsnip mark.hl{font-weight:600}

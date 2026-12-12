@@ -96,14 +96,9 @@ def _session_lock_path() -> pathlib.Path:
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        import subprocess
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                             capture_output=True, text=True, encoding="cp866",
-                             errors="replace").stdout
-        return str(pid) in out
-    except Exception:
-        return False
+    """Жив ли процесс. Не tasklist: под pythonw он мигает видимым окном консоли."""
+    from .proc import pid_alive
+    return pid_alive(pid)
 
 
 def _acquire_session_lock() -> pathlib.Path:

@@ -269,6 +269,92 @@ def table_to_markdown(table_el) -> str:
     return "\n".join("| " + " | ".join(r) + " |" for r in grid)
 
 
+def _md_table_rows(lines: list[str]) -> str:
+    """markdown-таблица из плоского текста → наш формат «| a | b |» (без строки-разделителя)."""
+    rows = []
+    for ln in lines:
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if not any(cells):
+            continue
+        if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+            continue                                   # |---|---| — разделитель markdown
+        rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join(rows) if len(rows) >= 2 else ""
+
+
+_MD_HEAD_RE = re.compile(r"^(#{1,6})\s+(\S.*)$")
+# страница-«мусор»: модель вместо текста вернула свой разбор (<analyze>) или JSON раскладки
+_JUNK_PAGE_RE = re.compile(r"^\s*(?:<analyze>|\[\s*[\[{]|\{\s*\")")
+# преамбула распознавателя: «The image has been rotated 90 degrees… Extracted text:»
+_OCR_PREAMBLE_RE = re.compile(
+    r"^.*?(?:Extracted text:|text in the image is:|Извлечённый текст:)", re.S)
+
+
+def _plain_text_blocks(text: str, page: int) -> list[dict]:
+    """Плоская страница (OCR вернул текст/markdown, а не HTML с `data-label`).
+
+    Такие страницы раньше склеивались в один текстовый блок: заголовки вида
+    «# 2.1.7 Процесс …» оставались внутри абзаца, раздел терялся, а таблицы
+    уезжали в эмбеддинг простынёй (реально: 06/p10, 08/p25, 05/p15).
+    """
+    t = _OCR_PREAMBLE_RE.sub("", text or "", count=1)
+    blocks: list[dict] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if buf:
+            body = " ".join(" ".join(buf).split())
+            if body:
+                blocks.append({"kind": "text", "text": body, "page": page})
+            buf.clear()
+
+    lines = t.splitlines()
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s:
+            flush()
+            i += 1
+            continue
+        m = _MD_HEAD_RE.match(s)
+        if m:
+            flush()
+            # без нумерации «# …» — это название диаграммы/таблицы, а не раздел
+            head, rest = _heading_from_label(m.group(2).strip())
+            if head:
+                blocks.append({"kind": "header", "level": _header_level(head),
+                               "text": head, "page": page})
+                if rest:
+                    blocks.append({"kind": "text", "text": rest, "page": page})
+            else:
+                blocks.append({"kind": "caption", "text": m.group(2).strip(), "page": page})
+            i += 1
+            continue
+        if s.startswith("|"):
+            flush()
+            run = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                run.append(lines[i])
+                i += 1
+            md = _md_table_rows(run)
+            blocks.append({"kind": "table" if md else "text",
+                           "text": md or "\n".join(run), "page": page})
+            continue
+        head, rest = _heading_from_label(s)
+        if head:
+            flush()
+            blocks.append({"kind": "header", "level": _header_level(head),
+                           "text": head, "page": page})
+            if rest:
+                blocks.append({"kind": "text", "text": rest, "page": page})
+            i += 1
+            continue
+        buf.append(s)
+        i += 1
+    flush()
+    return blocks
+
+
 def blocks_from_html_page(html: str, page: int) -> list[dict]:
     """HTML страницы → линейный список блоков в порядке документа.
 
@@ -283,6 +369,18 @@ def blocks_from_html_page(html: str, page: int) -> list[dict]:
 
     out: list[dict] = []
     root = soup.body or soup
+
+    # страница без HTML-блоков: OCR вернул текст/markdown (06/p10, 08/p25, 05/p15) — lxml
+    # заворачивает такую простыню в один <p>. Без этой ветки страница давала один
+    # склеенный абзац: заголовки «# 2.1.7 …» оставались внутри текста, таблицы — простынёй.
+    if (not soup.find(attrs={"data-label": True}) and not soup.find("table")
+            and len(root.find_all(True, recursive=True)) <= 1):
+        text = root.get_text("\n")
+        if _JUNK_PAGE_RE.match(text):
+            # распознаватель вернул свою «аналитику» вместо текста страницы (03/p15,
+            # 04/p19): восстановить нечего, лечится только переOCR
+            return []
+        return _plain_text_blocks(text, page)
 
     def walk(node):
         for el in getattr(node, "children", []):
@@ -309,6 +407,13 @@ def blocks_from_html_page(html: str, page: int) -> list[dict]:
             if label in ("Caption", "Table-Title", "Figure-Caption"):
                 txt = " ".join(_clean(el.get_text(" ", strip=True)).split())
                 if txt:
+                    head, rest = _heading_from_label(txt)
+                    if head:
+                        out.append({"kind": "header", "level": _header_level(head),
+                                    "text": head, "page": page})
+                        if rest:
+                            out.append({"kind": "text", "text": rest, "page": page})
+                        continue
                     out.append({"kind": "caption", "text": txt, "page": page})
                 continue
             if label == "Section-Header":
@@ -337,6 +442,13 @@ def blocks_from_html_page(html: str, page: int) -> list[dict]:
             txt = _clean(el.get_text(" ", strip=True))
             txt = " ".join(txt.split())
             if txt:
+                head, rest = _heading_from_label(txt)
+                if head:
+                    out.append({"kind": "header", "level": _header_level(head),
+                                "text": head, "page": page})
+                    if rest:
+                        out.append({"kind": "text", "text": rest, "page": page})
+                    continue
                 out.append({"kind": "text", "text": txt, "page": page})
 
     walk(root)
@@ -351,6 +463,43 @@ def _header_level(text: str) -> int:
     if re.match(r"^(приложение|раздел|глава)\b", (text or "").lower()):
         return 1
     return 2
+
+
+# Заголовок, помеченный OCR как Caption/Text. Модель-распознаватель путает стили:
+# в отчётах моделирования так размечены десятки подзаголовков «2.1.10 Процесс …»,
+# и раздел «прилипал» к предыдущему — путь оставался 2.1.9, а настоящий заголовок
+# уходил в текст чанка (id 3053). Путаница систематическая, поэтому лечится здесь,
+# а не переOCR: разметку от модели нельзя считать надёжной.
+_SECTION_NO_RE = re.compile(r"^\d+(?:\.\d+)+\.?\s+\S")
+# «1 Введение», «11 Приложение»: одноуровневая нумерация — заголовок без точки после цифры.
+# Короткая строка (≤ 6 слов), иначе под правило попадёт обычный абзац «5 При этом …».
+_L1_HEAD_RE = re.compile(r"^\d{1,2}\s+[A-ZА-ЯЁ]")
+# подписи-объекты документа: «Таблица 2.9 …», «Рисунок 2-9 …» — не заголовки
+_OBJECT_CAPTION = ("таблица", "рисунок", "рис.", "figure", "table", "схема", "диаграмма")
+
+
+def _heading_from_label(text: str) -> tuple[str, str]:
+    """«2.1.5 Процесс СКЛ.04 «…» Данный процесс описывает…» → (заголовок, остаток).
+
+    Остаток — обычный абзац, начинавшийся в том же блоке (OCR часто склеивает
+    подзаголовок с первым предложением раздела). Пустые строки — блок не заголовок.
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 200 or t.lower().startswith(_OBJECT_CAPTION):
+        return "", ""
+    # подзаголовок склеен с первым абзацем раздела: режем по закрывающей кавычке названия
+    cut = t.find("»")
+    rest = t[cut + 1:].strip() if cut != -1 else ""
+    if rest:
+        head = t[: cut + 1].strip()
+        return (head, rest) if len(head) <= 120 else ("", "")
+    if t.endswith((".", ";", ":", "…")):
+        return "", ""
+    if _SECTION_NO_RE.match(t):
+        return t, ""
+    if _L1_HEAD_RE.match(t) and len(t) <= 80 and len(t.split()) <= 6:
+        return t, ""
+    return "", ""
 
 
 def pages_from_html_dir(pattern: str) -> list[dict]:
@@ -457,7 +606,7 @@ def sections_from_blocks(pages: list[dict], default_title: str = "") -> list[dic
     for p in pages:
         pno = p["page"]
         for b in p.get("blocks") or []:
-            if b["kind"] == "header":
+            if b["kind"] in ("header", "heading"):
                 close()
                 lvl = b.get("level") or 2
                 path = [(l, t) for (l, t) in path if l < lvl] + [(lvl, b["text"])]
@@ -823,8 +972,13 @@ def apply_code_fixes(pages: list[dict], mapping: dict[str, str] | None = None,
 
 
 def apply_page_overrides(pages: list[dict], overrides: dict,
-                         restore_codes: bool = False) -> dict:
+                         restore_codes: bool = False, doc: str = "") -> dict:
     """Подменить текст переOCR-нутых страниц (`scripts/reocr_pages.py`).
+
+    Ключ записи — `doc:page`, а привязка к документу обязательна: номера страниц в отчётах
+    совпадают, и «страница 28» без документа подменяла 28-ю страницу КАЖДОГО отчёта при
+    пересборке (в 05_prodazhi так появились коды ЗКП из отчёта об обследовании).
+    Записи без поля `doc` (старый формат) применяются, только если документ не задан.
 
     Блоки диаграмм сохраняются из исходного OCR: их описывает отдельный механизм
     (`apply_diagram_descriptions`), и vision-OCR страницы их намеренно пропускает.
@@ -841,9 +995,13 @@ def apply_page_overrides(pages: list[dict], overrides: dict,
     applied = 0
     code_changes: list[dict] = []
     for p in pages:
-        ov = overrides.get(str(p.get("page"))) or overrides.get(p.get("page"))
+        ov = overrides.get(f"{doc}:{p.get('page')}") if doc else None
+        if not ov:
+            ov = overrides.get(str(p.get("page"))) or overrides.get(p.get("page"))
         if not ov:
             continue
+        if doc and isinstance(ov, dict) and ov.get("doc") and ov["doc"] != doc:
+            continue                       # запись относится к другому документу
         blocks = ov["blocks"] if isinstance(ov, dict) and "blocks" in ov else ov or []
         if not blocks:
             continue
@@ -864,8 +1022,10 @@ def apply_page_overrides(pages: list[dict], overrides: dict,
                 if not text:
                     continue
                 new.append({"kind": "table", "text": text, "page": page_no})
-            elif kind == "heading":
-                new.append({"kind": "heading", "text": text,
+            elif kind in ("heading", "header"):
+                # структурный разбор понимает только `header`: с `heading` переOCR-заголовок
+                # молча уходил в текст, и раздел снова «прилипал» к предыдущему
+                new.append({"kind": "header", "text": text,
                             "level": max(1, min(5, int(b.get("level") or 2))),
                             "page": page_no})
             elif kind == "note":

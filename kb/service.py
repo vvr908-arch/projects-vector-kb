@@ -122,19 +122,55 @@ def _section(meta: dict) -> str:
     return str(meta.get("sections") or meta.get("section") or "").strip()
 
 
-def _snippet(text: str, limit: int = SNIPPET_CHARS) -> str:
+def _snippet(text: str, limit: int = SNIPPET_CHARS, query: str | None = None) -> str:
     """Начало текста без служебного заголовка в квадратных скобках.
 
     Фрагменты ЧТЗ начинаются с «[ЧТЗ ШЛГ08 · Раздел: … · часть 2 из 3]»; в выдаче
     раздел показан отдельной строкой, поэтому в сниппете он дублируется зря.
+
+    С `query` окно сдвигается к первому совпадению: подсветка искомых слов в веб-выдаче
+    и в ленте видна только там, где слово реально попало в сниппет (в TUI показывается
+    весь чанк, поэтому там проблемы не было).
     """
     t = re.sub(r"^\[[^\]]{0,300}\]\s*", "", (text or "").strip())
     t = re.sub(r"\s+", " ", t)
+    if query:
+        low = t.lower()
+        first = [p for p in (low.find(w) for w in _snippet_words(query)) if p >= 0]
+        pos = min(first) if first else -1
+        # совпадение близко к началу — обычный сниппет его и так содержит
+        if pos > limit // 3:
+            start = max(0, pos - limit // 4)
+            space = t.find(" ", start)
+            if 0 <= space < pos:
+                start = space + 1
+            cut = t[start:start + limit]
+            space = cut.rfind(" ")
+            if space > limit * 0.6:
+                cut = cut[:space]
+            return "…" + cut.strip() + "…"
     if len(t) <= limit:
         return t
     cut = t[:limit]
     space = cut.rfind(" ")
     return (cut[:space] if space > limit * 0.6 else cut) + "…"
+
+
+_STOP_WORDS = {
+    "как", "что", "для", "или", "при", "это", "все", "всё", "чем", "без", "под", "над",
+    "про", "где", "так", "уже", "ещё", "его", "её", "они", "она", "оно", "тот", "эта",
+    "эти", "этот", "ли", "бы", "же", "если", "когда", "нужно", "надо",
+}
+
+
+def _snippet_words(query: str | None) -> list[str]:
+    """Значимые слова запроса — по ним сниппет центрируется вокруг совпадения.
+
+    Служебные слова не берём: иначе окно сдвигалось бы к первому «как» в тексте,
+    а не к искомому термину.
+    """
+    words = [w for w in re.split(r"[^0-9A-Za-zА-Яа-яЁё_]+", query or "") if len(w) >= 3]
+    return list(dict.fromkeys(w.lower() for w in words if w.lower() not in _STOP_WORDS))
 
 
 def _iso_date(meta: dict) -> str:
@@ -297,9 +333,17 @@ def project_list() -> dict:
     return out
 
 
-def sources() -> list[dict]:
-    """Список корпусов с покрытием: для чипов источников и вкладки «Источники»."""
-    cached = _cache_get(_tree_cache, "sources")
+def sources(project: str | None = None) -> list[dict]:
+    """Список корпусов с покрытием: для чипов источников и вкладки «Источники».
+
+    `project` обязателен для дерева: счётчик узла и список документов под ним должны
+    считаться ОДНИМ ключом и ОДНИМ фильтром. Раньше здесь всегда шёл весь корпус,
+    а дерево резалось по выбранному проекту — узел «Телеграм 27 · 11 441» раскрывался
+    в 23 чата и 4 456 фрагментов, и это читалось как ошибка счётчика.
+    """
+    proj = None if not project or project == "*" else project
+    key = "sources:" + (proj or "*")
+    cached = _cache_get(_tree_cache, key)
     if cached is not None:
         return cached
     con = store.connect()
@@ -310,17 +354,28 @@ def sources() -> list[dict]:
         # «исчезает» из интерфейса без объяснения, и непонятно, куда делись его фрагменты
         for r in con.execute("SELECT key, reason FROM exclusion WHERE kind = 'source'"):
             excluded[r["key"]] = r["reason"] or ""
-        # json_extract по 37 тыс. строк стоит секунды (парсинг JSON в каждой строке),
-        # а для чипов источников нужны только объёмы и покрытие кодами
+        # json_extract по 42 тыс. строк стоит секунды (парсинг JSON в каждой строке),
+        # а для чипов источников нужны только объёмы и покрытие кодами.
+        # Ключ документа — ТО ЖЕ выражение, что строит список дерева (см. tree()):
+        # у книг ПМИ/Excel документ — файл, у почты — цепочка разговора. Иначе
+        # «документов» в узле не совпадает с числом узлов под ним.
+        proj_cond = " AND json_extract(meta_json,'$.project')=?" if proj else ""
         rows = con.execute(
-            """SELECT source,
-                      COUNT(DISTINCT doc_id) docs,
+            f"""SELECT source,
+                      COUNT(DISTINCT CASE
+                        WHEN source IN ('pmi','xlsx','master')
+                          THEN IFNULL(json_extract(meta_json,'$.file'), doc_id)
+                        WHEN source IN ('email','email_thread')
+                          THEN IFNULL(NULLIF(json_extract(meta_json,'$.conversation_id'),''), doc_id)
+                        ELSE doc_id END) docs,
                       COUNT(*) chunks,
                       SUM(CASE WHEN IFNULL(fr_codes,'') <> '' THEN 1 ELSE 0 END) with_fr,
                       MAX(origin) origin
-                 FROM chunks GROUP BY source ORDER BY chunks DESC""").fetchall()
+                 FROM chunks WHERE 1=1{proj_cond}
+                GROUP BY source ORDER BY chunks DESC""",
+            (proj,) if proj else ()).fetchall()
         # Confluence: источник = пространство, поэтому чипу нужна подпись пространства
-        # (ключ NTZTempoERP сам по себе ничего не говорит).
+        # (ключ PROJ сам по себе ничего не говорит).
         # `WHERE source LIKE 'confluence%'` планировщик превращает в SCAN по всему корпусу
         # (1,5–9 с); список источников из подзапроса даёт SEARCH по индексу (86 мс).
         if any(str(r["source"]).startswith("confluence") for r in rows):
@@ -336,9 +391,9 @@ def sources() -> list[dict]:
         chains = 0
         if any(str(r["source"]) in ("email", "email_thread") for r in rows):
             chains = con.execute(
-                """SELECT COUNT(DISTINCT IFNULL(NULLIF(json_extract(meta_json,'$.conversation_id'),''),
-                                               doc_id))
-                     FROM chunks WHERE source IN ('email', 'email_thread')""").fetchone()[0]
+                "SELECT COUNT(DISTINCT IFNULL(NULLIF(json_extract(meta_json,'$.conversation_id'),''),"
+                " doc_id)) FROM chunks WHERE source IN ('email', 'email_thread')"
+                + proj_cond, (proj,) if proj else ()).fetchone()[0]
     finally:
         con.close()
     out = [{"source": r["source"], "docs": r["docs"], "chunks": r["chunks"],
@@ -365,6 +420,20 @@ def sources() -> list[dict]:
             item["parent"] = "email"
             item["label"] = "Почта · резюме цепочек"
     by_src = {i["source"]: i for i in out}
+    # Под-источники (страницы-реестры Confluence) в дереве живут ВНУТРИ своего
+    # пространства, отдельными корнями не рисуются. Значит и счётчик пространства
+    # должен включать их фрагменты: иначе узел показывал 306 · 3 571, а под ним
+    # лежало 322 страницы и 6 321 фрагмент — реестры считались «нигде».
+    # doc_id под-страниц не пересекаются с doc_id пространства (проверено: 0 из 16),
+    # поэтому сведение — простое сложение, без риска двойного учёта.
+    for item in out:
+        parent = item.get("parent") or ""
+        if parent.startswith("confluence:") and parent.count(":") == 1:
+            host = by_src.get(parent)
+            if host:
+                host["chunks"] += item["chunks"]
+                host["docs"] += item["docs"]
+                host["with_fr"] += item["with_fr"]
     mail = by_src.get("email")
     threads = by_src.get("email_thread")
     if mail and threads:
@@ -375,7 +444,7 @@ def sources() -> list[dict]:
         if chains:
             mail["docs"] = int(chains)
         mail["threads"] = threads["chunks"]
-    _cache_put(_tree_cache, "sources", out)
+    _cache_put(_tree_cache, key, out)
     return out
 
 
@@ -840,7 +909,7 @@ def _project_doc_counts(source: str, project: str | None) -> dict[str, int] | No
                 "SELECT json_extract(meta_json,'$.conversation_id') c, COUNT(*) n "
                 "FROM chunks WHERE source IN ('email','email_thread') "
                 "AND json_extract(meta_json,'$.project') = ? GROUP BY c", (project,)).fetchall()
-        elif source in ("pmi", "xlsx"):
+        elif source in BOOK_SOURCES:
             # У ПМИ и Excel «документ» в дереве — книга, и ключ там имя файла
             # (`meta_json.file`), а doc_id — хэш содержимого. Считать по doc_id значит
             # получить ключи, которых в дереве нет: фильтр по проекту срезал ВСЁ,
@@ -878,6 +947,55 @@ def _apply_project(docs: list[dict], allowed: dict[str, int] | None) -> list[dic
     return out
 
 
+# Корпуса, у которых документ дерева — ФАЙЛ-книга, а не doc_id фрагмента: у ПМИ,
+# Excel и «Мастер-файла» doc_id — ключ листа («xlsx:<хэш>»), лист лежит в meta.
+# Один список на три места (дерево, счётчики проекта, переход к фрагменту): разъедутся —
+# дерево покажет «документов нет» либо поиск отдаст «документ не найден в дереве».
+BOOK_SOURCES = ("pmi", "xlsx", "master")
+
+
+def locate(chunk_id: int) -> dict | None:
+    """Где фрагмент лежит в дереве: корпус-узел, документ и лист/раздел.
+
+    Ключ дерева у корпусов разный, и клиенту эти правила знать незачем:
+      • почта (`email`, `email_thread`) — узел = цепочка писем (`meta.conversation_id`);
+      • книги (`BOOK_SOURCES`) — узел = файл (`meta.file`), а не `xlsx:<хэш>` из doc_id;
+      • страница-под-источник Confluence (`confluence:SPACE:PAGEID`) живёт в дереве
+        пространства, поэтому корпус — первые два сегмента ключа;
+      • остальные корпуса — узел по `doc_id`.
+    """
+    con = store.connect()
+    try:
+        row = con.execute(
+            """SELECT id, source, doc_id, doc_title, chunk_no, page,
+                      json_extract(meta_json,'$.file') file,
+                      json_extract(meta_json,'$.sheet') sheet,
+                      json_extract(meta_json,'$.section') section,
+                      json_extract(meta_json,'$.conversation_id') conv,
+                      json_extract(meta_json,'$.date_from') date
+                 FROM chunks WHERE id=?""", (int(chunk_id),)).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return None
+    src = row["source"] or ""
+    if src in ("email", "email_thread"):
+        tree_source, doc_key = "email", row["conv"] or row["doc_id"]
+    elif src in BOOK_SOURCES:
+        tree_source, doc_key = src, row["file"] or row["doc_id"]
+    elif src.startswith("confluence"):
+        tree_source, doc_key = ":".join(src.split(":")[:2]), row["doc_id"]
+    else:
+        tree_source, doc_key = src, row["doc_id"]
+    return {
+        "id": row["id"], "source": src, "tree_source": tree_source,
+        "doc_id": doc_key, "chunk_no": row["chunk_no"], "page": row["page"],
+        "title": row["doc_title"], "file": row["file"], "sheet": row["sheet"],
+        "section": (row["section"] or "").strip(),
+        "date": (row["date"] or "")[:10],
+    }
+
+
 def tree(source: str, query: str = "", limit: int = 100, offset: int = 0,
          doc_id: str | None = None, project: str | None = None) -> dict:
     """Документы корпуса. Полный список кэшируется, страница режется из кэша.
@@ -900,7 +1018,7 @@ def tree(source: str, query: str = "", limit: int = 100, offset: int = 0,
         if docs is None:
             con = store.connect()
             try:
-                if source in ("pmi", "xlsx"):
+                if source in BOOK_SOURCES:
                     # у ПМИ и Excel документ — это КНИГА, а лист/раздел лежат в метаданных:
                     # иначе дерево показывало 574 «документа» по одной строке листа
                     rows = con.execute(
@@ -1204,9 +1322,12 @@ def browse(source=None, query=None, date_from=None, date_to=None, author=None,
         col = _BROWSE_SORT.get(sort, "d")
         arrow = "DESC" if str(order).lower() == "desc" else "ASC"
         total = con.execute(f"SELECT COUNT(*) FROM chunks WHERE {clause}", params).fetchone()[0]
+        # с отбором по тексту берём чанк целиком: сниппет надо центрировать вокруг
+        # совпадения, иначе подсветки в ленте не видно (слово лежит глубже 320 знаков)
+        text_col = "text" if query else "substr(text, 1, 320)"
         rows = con.execute(
             f"""SELECT id, source, doc_title, chunk_no, chars, author,
-                       {_BROWSE_DATE} d, substr(text, 1, 320) snip
+                       {_BROWSE_DATE} d, {text_col} snip
                   FROM chunks WHERE {clause}
                  ORDER BY {col} {arrow}, id {arrow}
                  LIMIT ? OFFSET ?""",
@@ -1215,7 +1336,8 @@ def browse(source=None, query=None, date_from=None, date_to=None, author=None,
         con.close()
     items = [{"id": r["id"], "source": r["source"], "title": r["doc_title"],
               "chunk_no": r["chunk_no"], "chars": r["chars"], "author": r["author"] or "",
-              "date": (r["d"] or "")[:19], "snippet": _snippet(r["snip"])} for r in rows]
+              "date": (r["d"] or "")[:19], "snippet": _snippet(r["snip"], query=query)}
+             for r in rows]
     return {"total": total, "offset": offset, "limit": limit,
             "items": items, "has_more": offset + len(items) < total}
 
@@ -1328,7 +1450,7 @@ def chunk(chunk_id: int) -> dict | None:
 
 # --------------------------------------------------------------------------- поиск
 
-def hit_payload(con, hit: dict) -> dict:
+def hit_payload(con, hit: dict, query: str | None = None) -> dict:
     """Один фрагмент в том виде, в котором его рисует лента."""
     meta = _meta(hit)
     try:
@@ -1356,7 +1478,7 @@ def hit_payload(con, hit: dict) -> dict:
         "cos": hit.get("cos"),
         "score": hit.get("score"),
         "url": url,
-        "snippet": _snippet(hit.get("text") or ""),
+        "snippet": _snippet(hit.get("text") or "", query=query),
         "label": search.describe(hit),
         "speakers": speakers(hit.get("text") or "") if hit.get("source") == "chat" else [],
         # лента: повтор документа со страницы выше и прикреплённые соседи («шире»)
@@ -1370,11 +1492,11 @@ def _search_key(params: dict) -> str:
     return json.dumps(params, sort_keys=True, ensure_ascii=False, default=str)
 
 
-def hits_payload(hits: list[dict]) -> list[dict]:
+def hits_payload(hits: list[dict], query: str | None = None) -> list[dict]:
     """Сырые фрагменты `search.hybrid` → JSON для ленты."""
     con = store.connect()
     try:
-        return [hit_payload(con, h) for h in hits]
+        return [hit_payload(con, h, query) for h in hits]
     finally:
         con.close()
 
@@ -1427,7 +1549,7 @@ def find(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
     hits = info.pop("hits")
     con = store.connect()
     try:
-        payload = [hit_payload(con, h) for h in hits]
+        payload = [hit_payload(con, h, query) for h in hits]
     finally:
         con.close()
     out = {"hits": payload, "ms": round((time.perf_counter() - t0) * 1000),
@@ -1450,7 +1572,7 @@ def synthesize(raw_hits: list[dict], question: str, *, model: str | None = None)
     res = ask_mod.answer_from_hits(raw_hits, question, model=model)
     con = store.connect()
     try:
-        payload_hits = [hit_payload(con, h) for h in res.get("hits") or []]
+        payload_hits = [hit_payload(con, h, question) for h in res.get("hits") or []]
     finally:
         con.close()
     groups = []

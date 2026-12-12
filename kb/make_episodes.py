@@ -744,6 +744,20 @@ def load_xlsx(path: Path) -> list[dict]:
     return rows
 
 
+def load_master(path: Path) -> list[dict]:
+    """Фрагменты мастер-файла: реестр ФР/ФТ отдельным корпусом source='master'.
+
+    Разбор тот же, что у Excel (книга, листы, строчные записи реестра), но источник
+    свой: мастер-файл фильтруется отдельно от остальных Excel-реестров, а коды
+    из колонок «Код ФР»/«Код ФТ» остаются историческими (справочники не переписывают).
+    """
+    rows = load_xlsx(path)
+    for r in rows:
+        r["source"] = "master"
+        r["origin"] = r.get("origin") or "Мастер-файл (реестр ФР/ФТ, история)"
+    return rows
+
+
 def load_pmi(path: Path) -> list[dict]:
     """Фрагменты ПМИ (сквозной пример): строка листа = фрагмент, отдельный корпус source='pmi'."""
     rows = []
@@ -813,6 +827,7 @@ def main(argv=None) -> int:
     ap.add_argument("--confluence-limit", type=int, default=0)
     ap.add_argument("--xlsx", action="store_true", default=True)
     ap.add_argument("--pmi", action="store_true", default=True)
+    ap.add_argument("--master", action="store_true", default=True)
     args = ap.parse_args(argv)
 
     episodes: list[dict] = []
@@ -878,6 +893,16 @@ def main(argv=None) -> int:
             print(f"{path.name}: {len(rows)} фрагментов ПМИ")
         if total_m:
             print(f"ПМИ: {total_m} фрагментов")
+
+    master_dir = RAW / "master"
+    if args.master and master_dir.exists():
+        total_master = 0
+        for path in sorted(master_dir.glob("*.jsonl")):
+            rows = load_master(path)
+            episodes.extend(rows)
+            total_master += len(rows)
+        if total_master:
+            print(f"Мастер-файл: {total_master} фрагментов")
 
     project_dir = RAW / "project"
     if project_dir.exists():

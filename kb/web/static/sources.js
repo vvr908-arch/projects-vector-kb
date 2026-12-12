@@ -85,8 +85,14 @@ function renderPanel() {
     table.innerHTML = '<div class="tr h"><span>Корпус</span><span class="num">Фрагм.</span>' +
       '<span class="num">Док.</span><span>поиск</span></div>';
     system.forEach((s) => {
-      const row = el('div', 'tr');
-      row.innerHTML = `<span title="${escapeHtml(s.slug)}">${escapeHtml(sourceLabel(s.slug))}</span>` +
+      const row = el('div', 'tr' + (s.parent ? ' sub' : ''));
+      // подчинённые (страницы-реестры Confluence) — уровень внутри пространства:
+      // отступ и пометка, иначе их фрагменты выглядят как отдельный корпус,
+      // а сумма строк не сходится с «всего»
+      const name = s.parent
+        ? `&nbsp;&nbsp;&nbsp;└ ${escapeHtml(s.name || s.slug)}`
+        : escapeHtml(sourceLabel(s.slug));
+      row.innerHTML = `<span title="${escapeHtml(s.slug)}">${name}</span>` +
         `<span class="num">${nfmt(s.chunks)}</span><span class="num">${nfmt(s.docs)}</span>` +
         `<span class="sysact" data-slug="${escapeHtml(s.slug)}"></span>`;
       table.appendChild(row);
@@ -97,7 +103,10 @@ function renderPanel() {
 
   const foot = el('div', 'mini');
   foot.style.marginTop = '8px';
-  const totalChunks = registry.reduce((acc, s) => acc + (s.chunks || 0), 0);
+  // подчинённые уже включены в счётчик своего корпуса — иначе «всего» считает
+  // фрагменты реестров Confluence дважды
+  const totalChunks = registry.reduce(
+    (acc, s) => acc + (s.parent ? 0 : (s.chunks || 0)), 0);
   foot.textContent = `Всего ${nfmt(totalChunks)} фрагментов; своих источников ${own.length}`;
   box.appendChild(foot);
 

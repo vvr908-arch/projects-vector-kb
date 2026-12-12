@@ -11,9 +11,52 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 
 from . import config, embed, store
+
+# Водяной знак разбора: до какой даты поручения уже извлечены и проверены. Ночной прогон
+# разбирает только сообщения с момента прошлого прогона, а не весь корпус: полный проход
+# 07.12 занял 2 ч 3 мин из 2 ч 51 мин прогона и упирался в лимит задачи планировщика.
+STATE = config.KB_DIR / "tasks_state.json"
+MARGIN_DAYS = 3          # запас: отбор идёт по дате СООБЩЕНИЯ, а не по времени ингеста
+
+
+def last_since() -> str:
+    """Когда закончился прошлый разбор (ISO), пусто — разбора ещё не было."""
+    try:
+        data = json.loads(STATE.read_text(encoding="utf-8"))
+        return str(data.get("since") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def cover_since(margin_days: int = MARGIN_DAYS) -> str:
+    """С какой даты разбирать: водяной знак минус запас.
+
+    Запас нужен из-за расхождения дат: письмо, приехавшее сегодня, может быть датировано
+    позавчерашним числом, и без запаса оно выпало бы из инкремента навсегда.
+    Пустая строка — разбора ещё не было либо запрошен полный проход (`--full`).
+    """
+    mark = last_since()
+    if not mark:
+        return ""
+    try:
+        return (datetime.fromisoformat(mark) - timedelta(days=margin_days)).date().isoformat()
+    except ValueError:
+        return ""
+
+
+def save_since(when: str = "") -> None:
+    """Запомнить, что поручения разобраны до этого момента."""
+    try:
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps({"since": when or datetime.now().isoformat(timespec="seconds")},
+                                    ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
 
 EXTRACT_SYSTEM = """Ты извлекаешь поручения из рабочей переписки проекта 1С.
 Верни СТРОГО JSON-массив объектов и ничего больше:
@@ -95,10 +138,13 @@ def sanitize() -> int:
     return fixed
 
 
-def dedupe(window_days: int = 14, ratio: float = 0.82) -> int:
-    """Сворачивает переформулировки одного поручения (тот же чат, окно дат)."""
-    from difflib import SequenceMatcher
+def dedupe(window_days: int = 14, ratio: float = 0.82, since: str = "") -> int:
+    """Сворачивает переформулировки одного поручения (тот же чат, окно дат).
 
+    `since` (YYYY-MM-DD) — проверять только поручения, созданные с этой даты: старые уже
+    свёрнуты прошлыми прогонами, а перебор «новое × всё в том же окне дат» — самая дорогая
+    стадия шага (замер 08.12: 231 с из 390).
+    """
     con = store.connect()
     store.init_schema(con)
     rows = con.execute(
@@ -109,20 +155,26 @@ def dedupe(window_days: int = 14, ratio: float = 0.82) -> int:
     for r in rows:
         cur = dict(r)
         cur_day = str(cur["created_at"] or "")[:10]
+        try:
+            cur_when = datetime.fromisoformat(cur_day)
+        except ValueError:
+            cur_when = None
+        # нормализация и разбор даты — один раз на строку: в переборе «каждый с каждым»
+        # эти две операции повторялись для каждой пары и составляли основную стоимость
+        cur_norm = _norm(cur["statement"])
+        cur["when"], cur["norm"] = cur_when, cur_norm
+        if since and cur_day and cur_day < since:
+            kept.append(cur)          # старое — только база для сравнения, дубли в нём свёрнуты
+            continue
         is_dup = False
         for k in kept:
             if k["chat_id"] != cur["chat_id"]:
                 continue
-            k_day = str(k["created_at"] or "")[:10]
-            try:
-                if abs((datetime.fromisoformat(cur_day) -
-                        datetime.fromisoformat(k_day)).days) > window_days:
+            k_when = k.get("when")
+            if cur_when and k_when:
+                if abs((cur_when - k_when).days) > window_days:
                     continue
-            except ValueError:
-                pass
-            a = _norm(k["statement"])
-            b = _norm(cur["statement"])
-            if SequenceMatcher(None, a, b).ratio() >= ratio:
+            if SequenceMatcher(None, k["norm"], cur_norm).ratio() >= ratio:
                 if len(cur["statement"]) > len(k["statement"]):
                     # оставляем более полную формулировку
                     con.execute("DELETE FROM task WHERE task_id=?", (k["task_id"],))
@@ -141,15 +193,25 @@ def dedupe(window_days: int = 14, ratio: float = 0.82) -> int:
     return removed
 
 
-def extract(limit: int = 0, batch_size: int = 4) -> int:
-    """Извлекает поручения из эпизодов с признаком задачи. Возвращает число добавленных."""
+def extract(limit: int = 0, batch_size: int = 4, since: str = "") -> int:
+    """Извлекает поручения из эпизодов с признаком задачи. Возвращает число добавленных.
+
+    `since` (YYYY-MM-DD) — брать только сообщения с этой даты (инкремент ночного прогона);
+    пусто — весь корпус (первый запуск или `--full`).
+    """
     con = store.connect()
     store.init_schema(con)
-    rows = con.execute(
-        """SELECT id, source, doc_id, doc_title, author, text, meta_json
-           FROM chunks
-           WHERE source IN ('chat','meeting','email')
-             AND json_extract(meta_json,'$.has_task') = 1""").fetchall()
+    sql = ("""SELECT id, source, doc_id, doc_title, author, text, meta_json
+              FROM chunks
+              WHERE source IN ('chat','meeting','email')
+                AND json_extract(meta_json,'$.has_task') = 1""")
+    params: tuple = ()
+    if since:
+        sql += " AND substr(json_extract(meta_json,'$.date_from'),1,10) >= ?"
+        params = (since,)
+    rows = con.execute(sql, params).fetchall()
+    print(f"  поручения: эпизодов с признаком задачи {len(rows)}"
+          + (f" (с {since})" if since else " (весь корпус)"), flush=True)
     if limit:
         rows = rows[:limit]
     added = 0
@@ -207,8 +269,13 @@ REJECT_MARKERS = ("#дейли", "#daily", "план работ", "повест�
                   "- нормализация", "- связаться")
 
 
-def close_by_llm(limit: int = 0, horizon_days: int = 30, per_task: int = 3) -> int:
-    """Закрытие через модель: для каждой задачи проверяются до N кандидатов."""
+def close_by_llm(limit: int = 0, horizon_days: int = 30, per_task: int = 3,
+                 since: str = "") -> int:
+    """Закрытие через модель: для каждой задачи проверяются до N кандидатов.
+
+    `since` (YYYY-MM-DD) — рассматривать только подтверждения с этой даты: старое уже
+    проверялось прошлыми прогонами, а полный перебор кандидатов — самая дорогая часть.
+    """
     con = store.connect()
     store.init_schema(con)
     tasks = con.execute("SELECT * FROM task WHERE status='open'").fetchall()
@@ -224,9 +291,18 @@ def close_by_llm(limit: int = 0, horizon_days: int = 30, per_task: int = 3) -> i
         except (TypeError, ValueError):
             meta = {}
         day = str(meta.get("date_from") or "")[:10]
-        if len(day) == 10:
-            episodes.append(dict(id=r["id"], author=r["author"] or "", text=r["text"] or "", day=day))
+        if len(day) != 10 or (since and day < since):
+            continue
+        try:
+            when = datetime.fromisoformat(day)
+        except ValueError:
+            continue
+        episodes.append(dict(id=r["id"], author=r["author"] or "", text=r["text"] or "",
+                             day=day, when=when))
     episodes.sort(key=lambda x: x["day"])
+    days = [ep["day"] for ep in episodes]
+    print(f"  закрытие: открытых поручений {len(tasks)}, фрагментов-кандидатов {len(episodes)}"
+          + (f" (с {since})" if since else ""), flush=True)
 
     closed = 0
     for t in tasks:
@@ -237,13 +313,10 @@ def close_by_llm(limit: int = 0, horizon_days: int = 30, per_task: int = 3) -> i
             continue
         owner = (t["owner"] or "").strip()
         cands = []
-        for ep in episodes:
-            try:
-                gap = (datetime.fromisoformat(ep["day"]) - start).days
-            except ValueError:
-                continue
-            if gap < 0 or gap > horizon_days:
-                continue
+        for ep in episodes[bisect_left(days, created):]:
+            gap = (ep["when"] - start).days
+            if gap > horizon_days:
+                break
             body = _norm(ep["text"])
             # списки задач и планы подтверждением не являются
             if len(body) > 700 or any(m in body for m in REJECT_MARKERS):
@@ -361,16 +434,27 @@ def apply_daily() -> dict:
     con = store.connect()
     store.init_schema(con)
     created = closed = noted = 0
+    # Задачи грузим один раз и раскладываем по чатам: раньше на каждый из ~1800 пунктов
+    # дейли шёл отдельный SELECT по всей таблице (индекса на chat_id нет), да ещё
+    # SequenceMatcher считался ДО проверки пересечения слов. Стадия, не делающая ни одного
+    # запроса к модели, занимала больше часа; на базе 08.12 это и держало шаг 10.
+    by_chat: dict[str, list[dict]] = {}
+    for r in con.execute("SELECT task_id, statement, chat_id FROM task"):
+        row = dict(r)
+        row["norm"] = _norm(row["statement"])
+        row["words"] = {w for w in re.findall(r"[а-яёa-z]{5,}", row["norm"])}
+        by_chat.setdefault(str(row["chat_id"] or ""), []).append(row)
+
     for it in items:
-        rows = con.execute("SELECT * FROM task WHERE chat_id = ?", (it["chat"],)).fetchall()
+        rows = by_chat.get(str(it["chat"] or ""), [])
+        it_norm = _norm(it["statement"])
+        words_it = {w for w in re.findall(r"[а-яёa-z]{5,}", it_norm)}
         best, score = None, 0.0
-        words_it = {w for w in re.findall(r"[а-яёa-z]{5,}", _norm(it["statement"]))}
         for r in rows:
-            s = _similar(r["statement"], it["statement"])
-            words_row = {w for w in re.findall(r"[а-яёa-z]{5,}", _norm(r["statement"]))}
-            # мало похожести недостаточно: должно совпасть хотя бы одно значимое слово
-            if not (words_it & words_row):
+            # сначала дешёвое пересечение слов, и только потом дорогой SequenceMatcher
+            if not (words_it & r["words"]):
                 continue
+            s = SequenceMatcher(None, r["norm"], it_norm).ratio()
             if s > score:
                 best, score = r, s
         if best is None or score < 0.72:
@@ -438,8 +522,13 @@ def _name_in(owner: str, hay: str) -> bool:
     return False
 
 
-def close_open(horizon_days: int = 14) -> int:
-    """Закрывает поручения по последующей переписке (фильтр по датам, не по id)."""
+def close_open(horizon_days: int = 14, since: str = "") -> int:
+    """Закрывает поручения по последующей переписке (фильтр по датам, не по id).
+
+    `since` (YYYY-MM-DD) — смотреть только подтверждения с этой даты: более ранние уже
+    проверялись прошлыми прогонами, а перебор «каждая задача × каждый эпизод» — основная
+    стоимость шага (на корпусе 07.12 — 5945 задач и 30 тыс. эпизодов).
+    """
     con = store.connect()
     store.init_schema(con)
     tasks = con.execute("SELECT * FROM task WHERE status = 'open'").fetchall()
@@ -453,10 +542,16 @@ def close_open(horizon_days: int = 14) -> int:
         except (TypeError, ValueError):
             meta = {}
         day = str(meta.get("date_from") or "")[:10]
-        if len(day) == 10:
-            episodes.append(dict(id=r["id"], author=r["author"], text=r["text"] or "",
-                                 day=day, title=str(meta.get("doc_title") or "")))
+        if len(day) != 10 or (since and day < since):
+            continue
+        try:
+            when = datetime.fromisoformat(day)
+        except ValueError:
+            continue
+        episodes.append(dict(id=r["id"], author=r["author"], text=r["text"] or "",
+                             day=day, when=when, title=str(meta.get("doc_title") or "")))
     episodes.sort(key=lambda x: x["day"])
+    days = [ep["day"] for ep in episodes]      # для bisect: окно задачи без полного перебора
 
     closed = 0
     for t in tasks:
@@ -471,13 +566,8 @@ def close_open(horizon_days: int = 14) -> int:
         owner_first = _short_name(owner).lower()
         words = [w for w in re.findall(r"[а-яёa-z]{5,}", (t["statement"] or "").lower())][:6]
 
-        for ep in episodes:
-            try:
-                gap = (datetime.fromisoformat(ep["day"]) - start).days
-            except ValueError:
-                continue
-            if gap < 0:
-                continue
+        for ep in episodes[bisect_left(days, created):]:
+            gap = (ep["when"] - start).days
             if gap > horizon_days:
                 break
             body = _norm(ep["text"])

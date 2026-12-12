@@ -88,14 +88,10 @@ def bot_alive(kb_dir: pathlib.Path) -> bool:
         return False
     if pid <= 0:
         return False
-    # os.kill(pid, 0) на Windows не годится — проверяем через tasklist
-    try:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                             capture_output=True, text=True, timeout=15,
-                             errors="replace").stdout
-        return str(pid) in out
-    except (OSError, subprocess.SubprocessError):
-        return False
+    # Не tasklist: под pythonw.exe он открывает видимое консольное окно
+    # (ловилось ловушкой на окна). WinAPI — без окна и без дочернего процесса.
+    from kb.proc import pid_alive
+    return pid_alive(pid)
 
 
 # ─── запуск ──────────────────────────────────────────────────────────────────

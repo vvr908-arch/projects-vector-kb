@@ -68,9 +68,7 @@ def load_manifest(slug: str) -> dict:
 def _save_manifest(slug: str, data: dict) -> None:
     path = _manifest_path(slug)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    config.write_if_changed(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def doc_id_for(slug: str, path: Path) -> str:
@@ -569,9 +567,10 @@ def write_jsonl(slug: str, doc_id: str, rows: list[dict]) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     name = f"{_safe_stem(Path(doc_id).stem)}_{_sha1_text(doc_id)[:8]}.jsonl"
     path = out_dir / name
-    with path.open("w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    # без проверки содержимого каждый ночной прогон двигал mtime всех выгрузок источника,
+    # а mtime — признак свежести для `kb.health` и повод пересобирать эпизоды
+    payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    config.write_if_changed(path, payload)
     return path
 
 

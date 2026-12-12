@@ -2,19 +2,23 @@
 // «Фрагменты» (без модели) и «Синтез» (с цитатами), переключаются без перезагрузки.
 import {
   $, el, api, qs, state, sourceLabel, sourceShort, ruDate, nfmt, toast, errorBlock,
-  skeleton, renderRich, escapeHtml
+  skeleton, renderRich, escapeHtml, attachHistory, highlightHtml
 } from './util.js';
 import { reveal, openChunk } from './tree.js';
 
 let lastMessage = null;      // DOM последнего ответа
 let lastQuery = '';
 let eventSource = null;
+let qHistory = { remember: () => {} };   // история запросов поля ввода (↑/↓)
 
 // ------------------------------------------------------------------ рендер
 
 function hitCard(hit, index) {
   const card = el('div', 'hit');
   card.dataset.id = hit.id;
+  // карточки должны принимать программный фокус: после поиска фокус ставится
+  // на первый найденный фрагмент, и лента остаётся на нём, а не на конце выдачи
+  card.tabIndex = -1;
   const head = el('div', 'hit-h');
   head.innerHTML =
     `<span class="hit-n">${index + 1}</span>` +
@@ -29,7 +33,14 @@ function hitCard(hit, index) {
     sec.innerHTML = '<b>Раздел:</b> ' + escapeHtml(hit.section);
     card.appendChild(sec);
   }
-  if (hit.snippet) card.appendChild(el('div', 'hit-snip', hit.snippet));
+  // сниппет — начала чанка с окном вокруг первого совпадения; слова запроса подсвечены,
+  // чтобы найденное место читалось без пролистывания всего фрагмента
+  if (hit.snippet) {
+    const snip = el('div', 'hit-snip');
+    snip.innerHTML = highlightHtml(hit.snippet, lastQuery);
+    snip.dataset.snip = hit.snippet;
+    card.appendChild(snip);
+  }
 
   // участники чата: кто и сколько сообщений внутри фрагмента
   if (hit.speakers && hit.speakers.length) {
@@ -145,6 +156,24 @@ async function feedMore(box, wider) {
     wait.textContent = 'ошибка: ' + (e.message || e);
   } finally {
     feed.busy = false;
+  }
+}
+
+// --------------------------------------------- возврат ленты к первому фрагменту
+// После ответа прокручиваем ленту к НАЧАЛУ выдачи и ставим фокус на первый найденный
+// фрагмент. Раньше scrollTop = scrollHeight показывал конец выдачи, и первый результат
+// каждый раз приходилось искать прокруткой назад.
+function focusFirstHit(box) {
+  if (!box) return;
+  const thread = $('#thread');
+  const card = box.querySelector('.hit');
+  if (card) {
+    card.tabIndex = -1;
+    card.focus({ preventScroll: true });
+  }
+  if (thread) {
+    const top = box.getBoundingClientRect().top - thread.getBoundingClientRect().top + thread.scrollTop;
+    thread.scrollTop = Math.max(0, top - 6);
   }
 }
 
@@ -328,7 +357,7 @@ async function searchOnly(query, msg) {
     if (!state.last) state.last = {};
     state.last.hits = data.hits;
     state.last.query = query;
-    $('#thread').scrollTop = $('#thread').scrollHeight;
+    focusFirstHit(msg.querySelector('.view-frags'));
   } catch (e) {
     pending.remove();
     setWho(msg, 'ошибка поиска');
@@ -365,7 +394,7 @@ function askStream(query, msg) {
     if (!state.last) state.last = {};
     state.last.hits = d.hits;
     state.last.query = query;
-    $('#thread').scrollTop = $('#thread').scrollHeight;
+    focusFirstHit(hitsBox);
   });
 
   es.addEventListener('answer', (ev) => {
@@ -375,7 +404,8 @@ function askStream(query, msg) {
     state.last.ask = d;
     setWho(msg, `ответ · ${d.found ? 'по ' + (d.sources ? d.sources.length : 0) + ' источникам' : 'нет данных'} · ` +
       `${(d.elapsed != null ? Number(d.elapsed).toFixed(1) : '—')} с`);
-    $('#thread').scrollTop = $('#thread').scrollHeight;
+    // синтез дописывается ПОД выдачей: показываем его начало, а не конец ответа
+    focusFirstHit(msg.querySelector('.view-answer'));
   });
 
   es.addEventListener('error', (ev) => {
@@ -407,7 +437,10 @@ function askStream(query, msg) {
 // `/fr <код>` даёт тот же ответ, что бот и TUI: реестр ФР мастер-файла, наличие ЧТЗ
 // со ссылкой на первоисточник и обсуждения кода в чатах/почте/встречах. Раньше ввод
 // уходил синтезом модели, хотя подсказка в композере обещала карточку требования.
-const FR_RE = /^\/fr\b\s*(.*)$/i;
+// Ключ поиска понимает и латиницу, и кириллицу: /fr и /ФР — одно и то же.
+// В JS \b не работает с кириллицей (она не входит в \w), поэтому границу слова
+// задаём явно — пробелом или концом строки, иначе «/ФР СЕБ18» не распознаётся.
+const FR_RE = /^\/(?:fr|фр)(?:\s+|$)(.*)$/i;
 
 function frLink(text, url) {
   if (!url) return document.createTextNode(text);
@@ -436,6 +469,26 @@ function frBlock(data) {
 
   const bits = [m.name, m.cls, m.object].filter(Boolean);
   if (bits.length) box.appendChild(el('div', 'fr-meta', bits.join(' · ')));
+
+  // ЧТЗ по коду не заведено — показываем саму формулировку и комментарий с учётом
+  // замечаний ТА (как в /fr бота): иначе карточка отвечает «ЧТЗ не заведено» и не даёт
+  // понять, о каком требовании речь. У части записей «Первоначальное описание» пусто —
+  // тогда берём «Концепцию реализации», иначе карточка состояла бы из одного названия.
+  if (m && /^не реализован/.test(data.verdict || '')) {
+    const desc = m.formulation || m.concept;
+    if (desc) {
+      const row = el('div', 'fr-desc');
+      row.innerHTML = `<span class="k">${m.formulation ? 'Формулировка ФР' : 'Описание ФР (концепция реализации)'}:</span> ` +
+        escapeHtml(desc);
+      box.appendChild(row);
+    }
+    if (m.ta_comment) {
+      const row = el('div', 'fr-desc');
+      row.innerHTML = '<span class="k">Комментарий с учётом замечаний ТА:</span> ' +
+        escapeHtml(m.ta_comment);
+      box.appendChild(row);
+    }
+  }
 
   const verdict = el('div', 'fr-verdict');
   verdict.appendChild(document.createTextNode('ЧТЗ: '));
@@ -494,7 +547,7 @@ async function frCard(code, msg) {
   if (!key) {
     setWho(msg, 'карточка требования');
     msg.appendChild(el('div', 'bubble',
-      'Укажите код: /fr ПРД43 или /fr ТПП03 — покажу ФТ/ФР, наличие ЧТЗ и обсуждения.'));
+      'Укажите код: /fr ПРД43 или /ФР ТПП03 — покажу ФТ/ФР, наличие ЧТЗ и обсуждения.'));
     return;
   }
   const pending = stageLine(msg, 'собираю карточку требования…');
@@ -520,6 +573,7 @@ export function send() {
   if (frMatch) {
     $('#empty')?.remove();
     pushUser(text);
+    qHistory.remember(text);
     lastQuery = text;
     ta.value = '';
     ta.style.height = '32px';
@@ -531,8 +585,10 @@ export function send() {
   if (!state.selected.size) { toast('Не выбран ни один источник: нажмите «ВСЁ» или включите корпус'); return; }
   $('#empty')?.remove();
   pushUser(text);
+  qHistory.remember(text);
   const msg = pushBot();
   lastQuery = text;
+  state.highlight = text;      // карточка фрагмента подсвечивает те же слова, что и выдача
   ta.value = '';
   ta.style.height = '32px';
   if (state.mode === 'ask') askStream(text, msg);
@@ -583,7 +639,7 @@ async function applyFullMode(on) {
     if (!id || !snip) continue;
     if (!snip.dataset.snip) snip.dataset.snip = snip.textContent;
     if (!on) {
-      snip.textContent = snip.dataset.snip;
+      snip.innerHTML = highlightHtml(snip.dataset.snip, lastQuery);
       snip.classList.remove('full');
       continue;
     }
@@ -597,7 +653,7 @@ async function applyFullMode(on) {
       }
       fullTextCache.set(id, text);
     }
-    snip.textContent = text;
+    snip.innerHTML = highlightHtml(text, lastQuery);   // в полном тексте — тот же подсвет
     snip.classList.add('full');
   }
 }
@@ -612,9 +668,24 @@ export function initChat() {
     if (localStorage.getItem('kb.full') === '1') applyFullMode(true);
   } catch (e) { /* приватный режим */ }
   $('#send').onclick = send;
+  // После поиска фокус стоит на первом найденном фрагменте — и печатный символ,
+  // набранный в этот момент, должен попасть в поле вопроса, а не потеряться.
+  $('#thread').addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key.length !== 1) return;            // только печатные символы
+    const ta = $('#q');
+    if (!ta) return;
+    e.preventDefault();
+    ta.focus();
+    ta.value += e.key;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  });
   $('#q').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   });
+  // ↑/↓ в поле запроса листают историю отправленных поисков: повторить тот же запрос
+  // с другими отборами или по другим источникам, не перепечатывая
+  qHistory = attachHistory($('#q'), 'kb.qhist', { multiline: true });
   $('#q').addEventListener('input', (e) => {
     const ta = e.target;
     ta.style.height = '32px';

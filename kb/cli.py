@@ -473,24 +473,54 @@ def cmd_digest(args) -> None:
 def cmd_tasks(args) -> None:
     from . import tasks as tasks_mod
     if getattr(args, "refresh", False):
+        # Инкремент по умолчанию: разбираем сообщения с прошлого прогона (минус запас).
+        # `--full` — весь корпус (первый прогон после переезда или подозрение на пропуски),
+        # `--since YYYY-MM-DD` — вручную заданная точка отсчёта.
+        since = "" if getattr(args, "full", False) else (
+            getattr(args, "since", "") or tasks_mod.cover_since())
+        print(f"поручения: разбор {'с ' + since if since else 'по всему корпусу (--full)'}",
+              flush=True)
+        marks: list[tuple[str, float]] = []
+
+        def step(name: str):
+            marks.append((name, time.time()))
+
+        step("старт")
         daily = tasks_mod.apply_daily()
+        step("дейли")
         print(f"дейли: разобрано {daily['parsed']}, создано {daily['created']}, "
               f"закрыто {daily['closed']}, обновлено {daily['noted']}")
-        added = tasks_mod.extract()
-        removed = tasks_mod.dedupe()
+        added = tasks_mod.extract(since=since)
+        step("извлечение")
+        removed = tasks_mod.dedupe(since=since)
+        step("дедупликация")
         cleaned = tasks_mod.sanitize()
-        closed_n = tasks_mod.close_open()
+        step("санитайз сроков")
+        closed_n = tasks_mod.close_open(since=since)
+        step("закрытие по правилам")
         if getattr(args, "llm", False):
-            closed_n += tasks_mod.close_by_llm(limit=getattr(args, "limit", 0))
+            closed_n += tasks_mod.close_by_llm(limit=getattr(args, "limit", 0), since=since)
+            step("закрытие через модель")
         print(f"извлечено: {added}, свёрнуто дублей: {removed}, "
               f"очищено некорректных сроков: {cleaned}, закрыто автоматически: {closed_n}")
         print(f"статусы: {tasks_mod.stats()}")
+        spent = [(name, t - (marks[i - 1][1] if i else t))
+                 for i, (name, t) in enumerate(marks)]
+        # знак ставим только после успешного прохода, иначе следующий прогон потеряет окно
+        tasks_mod.save_since()
+    else:
+        spent = []
     rows = tasks_mod.list_tasks(status=getattr(args, "status", "open"))
     if getattr(args, "json", False):
         print(json.dumps({"tool": "kb_tasks", "status": getattr(args, "status", "open"),
                           "count": len(rows), "tasks": rows}, ensure_ascii=False, indent=1))
         return
     print(tasks_mod.format_tasks(rows))
+    # время по стадиям — последней строкой: оркестратор пишет в лог только хвост вывода,
+    # и раньше эта строка терялась за списком поручений
+    if spent:
+        print("время по стадиям: " + ", ".join(f"{n} {d:.0f} с" for n, d in spent[1:]),
+              flush=True)
 
 
 def cmd_ask(args) -> None:
@@ -562,7 +592,7 @@ def _add_search_args(p, batch: bool) -> None:
     p.add_argument("--author", help="автор сообщения (для чатов)")
     p.add_argument("--doc", help="id документа внутри корпуса (doc_id)")
     p.add_argument("--folder", help="направление письма: INBOX | SENT")
-    p.add_argument("--space", help="пространство Confluence (ключ), напр. NTZTempoERP")
+    p.add_argument("--space", help="пространство Confluence (ключ), напр. PROJ")
     p.add_argument("--section", help="раздел Confluence верхнего уровня, напр. «Видео Встреч»")
     p.add_argument("--with-attachments", action="store_true",
                    help="только фрагменты с вложением (письма с файлами)")
@@ -682,7 +712,7 @@ def cmd_doctor(args) -> None:
             rows.append((fail, "провайдер", f"{config.API_BASE}: {type(e).__name__}: {e}"))
 
     # 5. источники: настроены ли в профиле и есть ли выгрузка
-    names = ("confluence", "mail", "telegram", "docs", "meetings", "xlsx", "pmi", "project")
+    names = ("confluence", "mail", "telegram", "docs", "meetings", "xlsx", "pmi", "master", "project")
     for src in names:
         sc = project_config.source(src)
         raw_dir = config.RAW_DIR / src
@@ -804,6 +834,10 @@ def main(argv=None) -> int:
     tk = sub.add_parser("tasks", help="реестр поручений")
     tk.add_argument("--refresh", action="store_true", help="извлечь поручения и закрыть выполненные")
     tk.add_argument("--llm", action="store_true", help="закрывать через модель (точнее, дороже)")
+    tk.add_argument("--since", default="", metavar="YYYY-MM-DD",
+                    help="разбирать сообщения с этой даты (по умолчанию — с прошлого прогона)")
+    tk.add_argument("--full", action="store_true",
+                    help="разобрать весь корпус, игнорируя отметку прошлого прогона")
     tk.add_argument("--limit", type=int, default=0)
     tk.add_argument("--status", default="open", choices=["open", "done", ""])
     tk.add_argument("--json", action="store_true")

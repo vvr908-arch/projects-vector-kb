@@ -1174,7 +1174,7 @@ def _source_file(hit: dict) -> str:
     elif src == "modeling":
         for ext in (".pdf", ".docx", ".xlsx"):
             cands.append(base / "modeling_reports" / f"{doc_id}{ext}")
-    elif src in ("xlsx", "pmi", "doc"):
+    elif src in ("xlsx", "pmi", "master", "doc"):
         raw = str(meta.get("file") or meta.get("path") or doc_id)
         if raw:
             cands.append(Path(raw) if os.path.isabs(raw) else base / raw)

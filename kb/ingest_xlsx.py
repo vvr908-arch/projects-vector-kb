@@ -33,8 +33,16 @@ SKIP_NAME = re.compile(r"^~\$|_temp_|_test_|^~", re.I)
 # обрезанная по 100 строк / 120 символов и полная из своего корпуса).
 EXCLUDE_NAMES = {str(x).strip().lower()
                  for x in (project_config.get("sources.files.xlsx_exclude") or [])}
-MAX_CHARS = 1800      # предел размера одного фрагмента
+# Предел размера одного фрагмента. Считается в СИМВОЛАХ, а окно эмбеддера — в токенах
+# bge-m3 (512): в русском тексте 1800 символов ≈ 600 токенов, и хвост фрагмента молча
+# обрезался при векторизации (замер: 74–80 % чанков Excel/мастер-файла были длиннее
+# 512 токенов). 1100 символов ≈ 380–420 токенов — с запасом на служебный префикс.
+MAX_CHARS = 1100      # предел размера одного фрагмента
 MAX_ROWS = 100        # строк на лист: достаточно, чтобы описать структуру
+# Подпись мастер-файла в выдаче. Файл идёт отдельным источником (`kb.ingest_master`,
+# source='master'), поэтому подпись говорит о содержимом, а не о формате: это реестр
+# ФР/ФТ с историческими кодами, а не «ещё один Excel».
+DEFAULT_MASTER_ORIGIN = "Мастер-файл (реестр ФР/ФТ, история)"
 LINKS_FILE = config.KB_DIR / "xlsx_links.json"
 
 
@@ -136,6 +144,65 @@ def _code_columns(header: list[str]) -> tuple[list[int], list[int]]:
     return fr_cols, ft_cols
 
 
+def _split_record(line: str, limit: int, keep: int = 450, sep: str = "\n") -> list[str]:
+    """Длинная запись реестра → части по границам полей, каждая с началом записи.
+
+    Одна запись = один фрагмент, но запись реестра ФР бывает 3–4 тыс. символов
+    (≈950 токенов): окно bge-m3 — 512, и хвост молча обрезался при векторизации.
+    Режем по разделителю полей, в каждую часть повторяем пролог (первые `keep`
+    символов — код и наименование): без него часть «Разработчик: 0 | ТА: 0» нечитаема.
+    """
+    if len(line) <= limit:
+        return [line]
+    fields = line.split(sep)
+    head, rest, size = [], [], 0
+    for f in fields:
+        if size + len(f) + len(sep) <= keep and len(head) < 4:
+            head.append(f)
+            size += len(f) + len(sep)
+        else:
+            rest.append(f)
+    if not rest:                                  # пролог сам по себе длинный
+        return [line[i:i + limit] for i in range(0, len(line), limit)]
+    prefix = sep.join(head) + sep
+    parts, buf = [], ""
+    for f in rest:
+        if buf and len(prefix) + len(buf) + len(f) + len(sep) > limit:
+            parts.append(prefix + buf)
+            buf = f
+        else:
+            buf = f if not buf else buf + sep + f
+    if buf:
+        parts.append(prefix + buf)
+    return parts or [line]
+
+
+def _split_row(line: str, limit: int, sep: str = "\n", keep: int = 60) -> list[str]:
+    """Строка листа шире лимита → части по границам ячеек.
+
+    Проверка «не влезает в текущий блок» срабатывает только когда в блоке уже что-то
+    есть: одна строка на 37 колонок (КНСИ/оценки ФР) уходила во фрагмент целиком и всё
+    равно обрезалась эмбеддером. Первую ячейку (№/код) повторяем в каждой части — иначе
+    часть не к чему привязать.
+    """
+    if len(line) <= limit:
+        return [line]
+    fields = line.split(sep)
+    head = fields[0] if fields and len(fields[0]) <= keep else ""
+    body = fields[1:] if head else fields
+    prefix = head + sep if head else ""
+    parts, buf = [], ""
+    for f in body:
+        if buf and len(prefix) + len(buf) + len(f) + len(sep) > limit:
+            parts.append(prefix + buf)
+            buf = f
+        else:
+            buf = f if not buf else buf + sep + f
+    if buf:
+        parts.append(prefix + buf)
+    return parts or [line]
+
+
 def _codes_from_value(value) -> set[str]:
     """Коды из ячейки: обычные (ПРД05) и коды обследования вида ПФО_ПРВ_48 -> ПРВ48."""
     raw = str(value or "")
@@ -199,16 +266,22 @@ def file_fragments(path: Path, max_rows: int = MAX_ROWS, value_chars: int = 120,
                              "первоначальное описание", "объект системы", "объект")
             blocks: list[tuple[list[str], set[str], str]] = []
             current: list[str] = []
-            size = 0
+            # шапка листа тоже уходит в текст чанка («Лист «…». Колонки: …»), поэтому её
+            # нужно учитывать в лимите: у «широких» реестров (37 колонок) одна шапка — это
+            # ~1000 символов, и без учёта фрагмент выходил за окно эмбеддера в полтора раза
+            head_len = 60 + len(", ".join(str(h).strip() for h in header[:40] if str(h).strip()))
+            size = head_len
             cur_codes: set[str] = set()
             for row in body:
                 pairs: list[str] = []
+                cells: dict[int, str] = {}                    # колонка → значение (для позиционного ряда)
                 items: list[tuple[int, int, str, str]] = []   # (rank, j, name, value)
                 title_hint = ""
                 for j, cell in enumerate(row):
                     value = clean(cell, line_chars)
                     if not value:
                         continue
+                    cells[j] = value
                     name = header[j] if j < len(header) else f"колонка {j + 1}"
                     pairs.append(f"{name}: {value}")
                     low = name.lower()
@@ -230,17 +303,42 @@ def file_fragments(path: Path, max_rows: int = MAX_ROWS, value_chars: int = 120,
                         continue        # строка-разделитель без кода и содержания
                     if not title_hint:
                         title_hint = next((it[3] for it in sorted(items) if it[0] < 99), "")
-                    # приоритетные колонки первыми, остальные — в исходном порядке
+                    # приоритетные колонки первыми, остальные — в исходном порядке;
+                    # поля — с новой строки: «|» в выдаче читается как обломок таблицы,
+                    # а карточка /fr и поиск разбирают поля по «Имя: значение» построчно
                     ordered = sorted(items, key=lambda t: (t[0], t[1]))
-                    rec_line = " | ".join(f"{n}: {v}" for _, _, n, v in ordered)
-                    blocks.append(([rec_line], row_codes, title_hint))
+                    rec_line = "\n".join(f"{n}: {v}" for _, _, n, v in ordered)
+                    # длинная запись не влезает в окно эмбеддера — режем по полям,
+                    # в каждой части повторяем код и наименование
+                    parts = _split_record(rec_line, MAX_CHARS - 220)
+                    if len(parts) == 1:
+                        blocks.append(([rec_line], row_codes, title_hint))
+                    else:
+                        for k, part in enumerate(parts, 1):
+                            mark = f"часть {k} из {len(parts)}"
+                            t = f"{title_hint} ({mark})" if title_hint else mark
+                            blocks.append(([part], row_codes, t))
                     continue
-                if current and size + len(line) > MAX_CHARS:
-                    blocks.append((current, cur_codes, ""))
-                    current, size, cur_codes = [], 0, set()
-                current.append(line)
-                size += len(line)
-                cur_codes |= row_codes
+                # обычный лист: строка — позиционный ряд по колонкам листа. Раньше каждая
+                # ячейка шла как «Имя колонки: значение», и на повтор имён приходилась
+                # четверть текста мастер-файла; перечень колонок теперь выводится один раз
+                # в шапке чанка, а позиции держатся за счёт прочерков в пустых ячейках.
+                # Ячейки — с новой строки, записи — через пустую строку: «|» в выдаче
+                # читается как обломок таблицы, а неразличимые подряд идущие строки
+                # склеиваются в кашу
+                width = max(len(header), (max(cells) + 1) if cells else 0)
+                vals = [cells.get(j) or "—" for j in range(width)]
+                while len(vals) > 1 and vals[-1] == "—":
+                    vals.pop()
+                # строка шире лимита режется по ячейкам: иначе одна «широкая» строка
+                # (37 колонок КНСИ/оценки ФР) уходит во фрагмент целиком
+                for part in _split_row("\n".join(vals), max(400, MAX_CHARS - head_len)):
+                    if current and size + len(part) > MAX_CHARS:
+                        blocks.append((current, cur_codes, ""))
+                        current, size, cur_codes = [], head_len, set()
+                    current.append(part)
+                    size += len(part) + 2
+                    cur_codes |= row_codes
             if current:
                 blocks.append((current, cur_codes, ""))
             if not blocks:
@@ -261,9 +359,15 @@ def file_fragments(path: Path, max_rows: int = MAX_ROWS, value_chars: int = 120,
                     text = (f"{sheet.title}: {label}. " + " \n".join(lines))
                     doc_title = f"{doc_base} / {sheet.title} / {label}"
                 else:
+                    # шапка колонок — один раз на чанк, позиции колонок фиксированы:
+                    # безымянная колонка получает «колонка N», иначе она «съест» сдвиг
+                    ncols = min(40, max([len(header)] + [len(ln.split("\n")) for ln in lines]))
+                    cols = [str(header[j]).strip()
+                            if j < len(header) and str(header[j]).strip() else f"колонка {j + 1}"
+                            for j in range(ncols)]
                     text = (f"Лист «{sheet.title}» файла «{doc_base}». "
-                            f"Колонки: {', '.join(h for h in header[:40] if h)}. Строки: "
-                            + " \n".join(lines))
+                            f"Колонки: {', '.join(cols)}. Строки:\n"
+                            + "\n\n".join(lines))
                     doc_title = f"{doc_base} / {sheet.title}"
                 out.append({
                     "doc_id": doc_id,
@@ -316,6 +420,11 @@ def iter_books(limit: int = 0, only: str = ""):
                 continue
             if path.name.lower() in exclude:
                 continue
+            if master_defaults(path):
+                # Мастер-файл — отдельный источник (`kb.ingest_master`): у него свои
+                # параметры нарезки и исторические коды ФР/ФТ из колонок. В общем
+                # корпусе Excel он читался бы обрезанным и без кодов.
+                continue
             if only and only.lower() not in path.name.lower():
                 continue
             yield path
@@ -346,7 +455,7 @@ def master_defaults(path: Path) -> dict:
                 "value_chars": int(project_config.get("sources.xlsx.master_value_chars") or 700),
                 "codes_from_columns": True,
                 "origin_label": str(project_config.get("sources.xlsx.master_origin")
-                                    or "Excel (мастер-файл, история)")}
+                                    or DEFAULT_MASTER_ORIGIN)}
     return {}
 
 
@@ -360,7 +469,7 @@ def main(argv=None) -> int:
     ap.add_argument("--codes-from-columns", action="store_true",
                     help="пометить фрагменты кодами ФР/ФТ из колонок «Код ФР»/«Код ФТ»")
     ap.add_argument("--origin", default=None,
-                    help="подпись источника в выдаче, напр. «Excel (мастер-файл, история)»")
+                    help="подпись источника в выдаче, напр. «Excel (реестры)»")
     args = ap.parse_args(argv)
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -375,9 +484,8 @@ def main(argv=None) -> int:
         if not rows:
             continue
         target = OUT / (path.stem[:80].replace("/", "_") + ".jsonl")
-        with target.open("w", encoding="utf-8") as f:
-            for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        config.write_if_changed(target, payload)
         books += 1
         frags += len(rows)
         chars += sum(len(r["text"]) for r in rows)

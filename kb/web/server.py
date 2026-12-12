@@ -105,7 +105,9 @@ def prewarm() -> None:
         service.stats()
         steps["stats_ms"] = round((time.perf_counter() - t) * 1000)
         t = time.perf_counter()
-        sources = service.sources()
+        # счётчики источников — сразу по проекту панели: без этого первый экран
+        # показывал объём всего корпуса, а дерево раскрывалось уже по проекту
+        sources = service.sources(config.DEFAULT_PROJECT or None)
         service.project_list()          # панель спрашивает список проектов на старте (7 с холода)
         steps["sources_ms"] = round((time.perf_counter() - t) * 1000)
         t = time.perf_counter()
@@ -234,7 +236,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/projects":
                 self._ok(service.project_list())
             elif path == "/api/sources":
-                self._ok(service.sources())
+                # проект обязателен: счётчик узла должен совпадать со списком под ним
+                self._ok(service.sources((qs.get("project") or [None])[0]))
             elif path == "/api/chats":
                 self._ok(service.chats())
             elif path == "/api/sections":
@@ -273,6 +276,11 @@ class Handler(BaseHTTPRequestHandler):
                     under=qs.get("under") or None))
             elif path == "/api/chunk":
                 data = service.chunk(int((qs.get("id") or ["0"])[0]))
+                self._ok(data) if data else self._err("фрагмент не найден", 404)
+            elif path == "/api/locate":
+                # где фрагмент лежит в дереве (корпус-узел + документ): правила ключей
+                # дерева знает сервер, а не каждый клиент по-своему
+                data = service.locate(int((qs.get("id") or ["0"])[0]))
                 self._ok(data) if data else self._err("фрагмент не найден", 404)
             elif path == "/api/neighbors":
                 self._ok(service.neighbors(int((qs.get("id") or ["0"])[0])))
@@ -581,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
                                date_from=date_from, date_to=date_to, project=project,
                                author=author, has_att=has_att, doc_id=doc_id)
         t_search = round((time.perf_counter() - t0) * 1000)
-        if not _sse_send(self, "hits", {"hits": service.hits_payload(raw), "ms": t_search,
+        if not _sse_send(self, "hits", {"hits": service.hits_payload(raw, question), "ms": t_search,
                                         "cached": False}):
             return
         if not _sse_send(self, "stage", {"stage": "synth", "found": len(raw)}):
@@ -614,7 +622,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store, must-revalidate")
         self.send_header("Connection", "close")
         self.close_connection = True
         self.end_headers()

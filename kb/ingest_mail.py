@@ -174,12 +174,14 @@ def load_jsonl(path: Path) -> dict[str, dict]:
 
 
 def write_jsonl(path: Path, records: dict[str, dict]) -> None:
-    """Атомарная запись: сначала .tmp, затем замена — обрыв не оставит полуфайл."""
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        for rec in records.values():
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    """Атомарная запись: сначала .tmp, затем замена — обрыв не оставит полуфайл.
+
+    Файл не перезаписывается, если содержимое не изменилось: mtime выгрузки — признак
+    свежести для `kb.health` и сигнал пересборки эпизодов, и лишнее касание ночью
+    запускает пересборку по изменению, которого не было.
+    """
+    text = "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records.values())
+    config.write_if_changed(path, text)
 
 
 def main(argv=None) -> int:

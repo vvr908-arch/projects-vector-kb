@@ -20,6 +20,7 @@ export const state = {
   section: '',              // путь раздела Confluence ('' — все разделы)
   under: new Set(),         // единый фильтр подчинённых: 'chat:<id>' | 'section:<путь>' | 'doc:<page_id>' | 'file:<doc_id>'
   last: null,               // последний ответ: {query, hits, ask}
+  highlight: '',            // текст активного поиска/фильтра — по нему подсвечиваются совпадения в чанке
   treeSource: null,         // раскрытый корпус в дереве
   ready: false
 };
@@ -27,12 +28,13 @@ export const state = {
 export const SOURCE_LABELS = {
   chtz: 'ЧТЗ',
   pmi: 'ПМИ',
+  master: 'Мастер-файл',
   confluence: 'Confluence',
   chat: 'Чаты (Telegram)',
   email: 'Почта',
   email_thread: 'Цепочки писем',
   meeting: 'Встречи и демонстрации',
-  xlsx: 'Excel · мастер-файл',
+  xlsx: 'Excel · реестры',
   modeling: 'Моделирование',
   project: 'Проектные артефакты'
 };
@@ -52,7 +54,7 @@ export function registerSourceLabels(items) {
 }
 
 export const sourceLabel = (s) => {
-  // источник Confluence — пространство: `confluence:NTZTempoERP` → «Confluence · NTZTempoERP».
+  // источник Confluence — пространство: `confluence:PROJ` → «Confluence · PROJ».
   // Страница-реестр — отдельный источник `confluence:SPACE:PAGEID`; её читаемое имя
   // приходит в поле label из /api/sources, здесь — безопасный фоллбэк.
   const raw = String(s || '');
@@ -65,7 +67,7 @@ export const sourceLabel = (s) => {
 };
 
 export const SOURCE_SHORT = {
-  chtz: 'ЧТЗ', pmi: 'ПМИ', confluence: 'CONF', chat: 'ЧАТ',
+  chtz: 'ЧТЗ', pmi: 'ПМИ', master: 'МАСТЕР', confluence: 'CONF', chat: 'ЧАТ',
   email: 'ПОЧТА', email_thread: 'ПОЧТА·Ц', meeting: 'ВСТРЕЧА',
   xlsx: 'XLSX', modeling: 'МОДЕЛЬ', project: 'ПРОЕКТ'
 };
@@ -87,6 +89,42 @@ export function escapeHtml(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+// Служебные слова: в запросе «как загрузить из ТИС» подсвечивать «как» во всём тексте
+// бессмысленно — оно есть в каждом фрагменте.
+const STOP_WORDS = new Set(['как', 'что', 'для', 'или', 'при', 'это', 'все', 'всё', 'чем',
+  'без', 'под', 'над', 'про', 'где', 'так', 'уже', 'ещё', 'его', 'её', 'они', 'она', 'оно',
+  'тот', 'эта', 'эти', 'этот', 'ли', 'бы', 'же', 'если', 'когда', 'нужно', 'надо']);
+
+// Значимые слова запроса/фильтра: по ним подсвечиваются совпадения в тексте фрагмента
+// (в TUI то же самое делает reverse bold). Слова короче трёх знаков не берём — «в», «на»,
+// «и» подсвечивали бы половину текста.
+export function queryWords(text) {
+  const words = String(text || '').split(/[^0-9A-Za-zА-Яа-яЁё_]+/i)
+    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w.toLowerCase()));
+  return Array.from(new Set(words.map((w) => w.toLowerCase())))
+    .sort((a, b) => b.length - a.length);   // длинные первыми: «спецификация» раньше «спец»
+}
+
+// Текст с подсветкой слов запроса → безопасный HTML (для innerHTML).
+// Возвращает уже экранированную строку, поэтому вставлять только как разметку.
+// Короткие слова (3–4 знака: «ТИС», «ПМИ») ищутся целым словом, иначе они цепляют
+// полслова в соседних («ТИСов», «ПМИшки»); длинные — как подстроку, чтобы «загрузк»
+// находила и «загрузки», и «загрузкой».
+export function highlightHtml(text, query) {
+  const src = String(text == null ? '' : text);
+  const words = queryWords(query);
+  if (!words.length || !src) return escapeHtml(src);
+  const esc = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('(' + words
+    .map((w) => (w.length <= 4
+      ? '(?<![0-9A-Za-zА-Яа-яЁё_])' + esc(w) + '(?![0-9A-Za-zА-Яа-яЁё_])'
+      : esc(w)))
+    .join('|') + ')', 'gi');
+  return src.split(re)
+    .map((part, i) => (i % 2 ? `<mark class="hl">${escapeHtml(part)}</mark>` : escapeHtml(part)))
+    .join('');
 }
 
 export async function api(path, opts) {
@@ -176,4 +214,55 @@ export function skeleton(lines = 3) {
     wrap.appendChild(bar);
   }
   return wrap;
+}
+
+// История запросов в поле ввода: ↑/↓ листают ранее отправленные запросы, чтобы
+// повторить тот же поиск с другими отборами (источники, даты, режим) без перепечатки.
+// История живёт в localStorage и переживает перезагрузку страницы; последние 50 запросов.
+// Возвращает { remember(text) } — вызывать при фактической отправке запроса.
+export function attachHistory(input, key, { multiline = false } = {}) {
+  if (!input) return { remember: () => {} };
+  let idx = null;                 // null — не листаем (в поле черновик пользователя)
+  let draft = '';                 // что было набрано до первого ↑
+  let applying = false;           // свои же события input не должны сбрасывать листание
+
+  const load = () => {
+    try {
+      const arr = JSON.parse(localStorage.getItem(key) || '[]');
+      return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x.trim()) : [];
+    } catch (e) { return []; }      // приватный режим / битое значение
+  };
+
+  const remember = (text) => {
+    const t = String(text || '').trim();
+    if (!t) return;
+    const hist = load().filter((x) => x !== t);   // повтор поднимаем в конец, не дублируем
+    hist.push(t);
+    while (hist.length > 50) hist.shift();
+    try { localStorage.setItem(key, JSON.stringify(hist)); } catch (e) { /* приватный режим */ }
+    idx = null;
+  };
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    // многострочное поле: ↑/↓ внутри набранного текста — это перемещение по строкам
+    if (multiline && input.value.includes('\n')) return;
+    const hist = load();
+    if (!hist.length) return;
+    if (idx === null) { draft = input.value; idx = hist.length; }
+    idx = e.key === 'ArrowUp' ? Math.max(0, idx - 1) : Math.min(hist.length, idx + 1);
+    e.preventDefault();
+    applying = true;
+    input.value = idx >= hist.length ? draft : hist[idx];
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    try { input.setSelectionRange(input.value.length, input.value.length); } catch (err) { /* textarea */ }
+    applying = false;
+    if (idx >= hist.length) idx = null;
+  });
+
+  // правка текста руками — значит листание закончилось
+  input.addEventListener('input', () => { if (!applying) idx = null; });
+
+  return { remember };
 }

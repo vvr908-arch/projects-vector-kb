@@ -34,6 +34,7 @@ from . import config, embed, lockfile, make_episodes, projects, store, textutil
 # корпус -> (загрузчик make_episodes, source, origin по умолчанию)
 KNOWN = {
     "pmi": ("load_pmi", "pmi", "ПМИ (сквозной пример)"),
+    "master": ("load_master", "master", "Мастер-файл (реестр ФР/ФТ, история)"),
     "project": ("load_project", None, None),
     "xlsx": ("load_xlsx", None, None),
     "confluence": ("load_confluence", None, None),

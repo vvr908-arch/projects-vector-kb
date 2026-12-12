@@ -12,8 +12,6 @@
 фрагментов (чтобы поиск по проекту заработал без пересборки).
 """
 import datetime
-
-
 KINDS = ("source", "thread", "chat", "doc", "chunk")
 # порядок применения: широкие правила первыми, точные — поверх
 _ORDER = ("source", "thread", "chat", "doc", "chunk")
