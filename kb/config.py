@@ -145,6 +145,20 @@ COS_THRESHOLD_CODE: float = float(_search.get("cos_threshold_code") or 0.35)
 # порог для режима «шире»: ниже основной планки, чтобы добрать хвост и соседние фрагменты
 COS_THRESHOLD_WIDE: float = float(_search.get("cos_threshold_wide") or 0.35)
 COS_THRESHOLD_NEIGHBOUR: float = float(_search.get("cos_threshold_neighbour") or 0.30)
+# порог в режиме «определение»: запрос там — один термин, и его косинус честно ниже,
+# чем у длинного вопроса (замер: «social impact definition» 0.38 против «social impact»
+# 0.55). Общий порог 0.45 отправлял такие фрагменты в weak и в хвост выдачи.
+COS_THRESHOLD_DEFINITION: float = float(_search.get("cos_threshold_definition") or 0.36)
+
+
+def definition_intent() -> dict:
+    """Настройки распознавания интента «определение» (профиль → умолчания)."""
+    return dict(_pc.get("search.definition_intent") or {})
+
+
+def cross_language() -> dict:
+    """Настройки кросс-языкового поиска (перевод запроса на язык корпуса)."""
+    return dict(_pc.get("search.cross_language") or {})
 
 
 def api_key() -> str:

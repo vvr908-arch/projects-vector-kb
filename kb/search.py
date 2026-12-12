@@ -14,7 +14,8 @@ from datetime import datetime
 
 import numpy as np
 
-from . import abbrev, config, exclusions, embed, metadata, people, project_config, store, textutil
+from . import (abbrev, config, exclusions, embed, metadata, people, project_config,
+               query_intent, store, textutil)
 
 
 def norm_word(value: str) -> str:
@@ -266,6 +267,9 @@ def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
 
 
 LAST_TIMINGS: dict = {}   # замер последнего поиска: нужно для разбора медленных ответов
+# Как был понят последний запрос: интент «определение», термин, перевод (кросс-язык).
+# Панель показывает это под выдачей — иначе непонятно, почему выдача изменилась.
+LAST_PLAN: dict = {}
 
 _TABLE_LINE = re.compile(r"^(Таблица\s+\d+.*|\(колонки:.*\))$", re.IGNORECASE)
 
@@ -588,7 +592,7 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
                  q_lemma_raw: str | None = None, has_attachments=None,
                  q_original: str | None = None, space=None, section=None,
                  under=None, author_role: str | None = None,
-                 deep: int | None = None) -> list[dict]:
+                 deep: int | None = None, definition_term: str | None = None) -> list[dict]:
     import time as _t
     _TID = _trace_id()          # KB_TRACE_ID=<id> — печатать путь фрагмента по этапам
     t_start = _t.perf_counter()
@@ -1006,6 +1010,16 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
                     if is_start:
                         code_prio.add(cid)
                         scores[cid] = scores.get(cid, 0.0) + 0.014
+    # 3d. режим «определение»: фрагмент, где рядом с термином стоит маркер определения
+    # («… is defined as …», «… — это …»), полезнее фрагмента, где термин лишь упомянут
+    # по теме. Буст аддитивный и в единицах RRF (позиция ≈ 0.016), поэтому он поднимает
+    # определение на 2–3 места, но не вытесняет точные кодовые находки.
+    if definition_term:
+        _dw = float(config.definition_intent().get("boost") or 0.05)
+        for _cid, _ch in chunks.items():
+            _d = query_intent.definition_score((_ch or {}).get("text") or "", definition_term)
+            if _d:
+                scores[_cid] = scores.get(_cid, 0.0) + _dw * _d
     if _is_mail_source(source):
         # почта: свежесть — первый ключ, релевантность — второй (внутри группы)
         ranked = sorted(scores.items(),
@@ -1346,13 +1360,45 @@ def _trace_id() -> int:
     return int(raw) if raw.isdigit() else 0
 
 
+def _merge_by_rank(lists: list[list[dict]], k: int,
+                   per_doc_limit: int = 6) -> list[dict]:
+    """Слить выдачи нескольких проходов (разные формулировки запроса) по RRF.
+
+    Кросс-языковые проходы отвечают на один вопрос разными словами, и их косинусы
+    несопоставимы (русский термин против английского в англоязычном корпусе) —
+    сливаем по позициям, как в основном ранжировании. Лимит на документ общий:
+    иначе один документ занимает все слоты сразу из двух проходов.
+    """
+    scores: dict[int, float] = {}
+    by_id: dict[int, dict] = {}
+    for hits in lists:
+        for rank, h in enumerate(hits or []):
+            cid = h.get("id")
+            if cid is None:
+                continue
+            scores[cid] = scores.get(cid, 0.0) + 1.0 / (config.RRF_K + rank + 1)
+            by_id.setdefault(cid, h)
+    per_doc: dict[tuple, int] = {}
+    out: list[dict] = []
+    for cid, _score in sorted(scores.items(), key=lambda kv: -kv[1]):
+        h = by_id[cid]
+        key = (h.get("source"), h.get("doc_id"))
+        if per_doc.get(key, 0) >= per_doc_limit:
+            continue
+        per_doc[key] = per_doc.get(key, 0) + 1
+        out.append(h)
+        if len(out) >= k:
+            break
+    return out
+
+
 def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None,
            ft=None, fr=None, origin=None, author=None, doc_id=None, lemma_like=None,
            folder=None, project=None, threshold: float = config.COS_THRESHOLD,
            respect_codes: bool = True, date_from=None, date_to=None,
            has_attachments=None, space=None, section=None, under=None,
            author_role: str | None = None, deep: int | None = None,
-           wider: bool = False) -> list[dict]:
+           wider: bool = False, definition: bool | None = None) -> list[dict]:
     _TID = _trace_id()          # KB_TRACE_ID=<id> — печатать путь фрагмента по этапам
     con = store.connect()
     LAST_TIMINGS.clear()
@@ -1360,6 +1406,15 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
     try:
         if project is None:
             project = config.DEFAULT_PROJECT      # по умолчанию — только основной проект
+        # Как понять запрос: определение (тогда ищем термин, а не всю фразу) и нужен ли
+        # перевод на язык корпуса. Решение принимается ДО expand и до лемматизации:
+        # именно служебные слова «определение»/«definition» портили и вектор, и гейт.
+        qp = query_intent.plan(query, force=definition)
+        LAST_PLAN.clear()
+        LAST_PLAN.update(qp)
+        definition_term = qp.get("term") or "" if qp.get("intent") == "definition" else ""
+        if definition_term:
+            query = definition_term
         # аббревиатуры («КП», «ТЧ», «НСИ») дают слабый вектор и не имеют лексической опоры:
         # дописываем расшифровки — замер на срезе ПМИ поднял целевой пункт с 19-го места на 1-е.
         # Леммы ДО expand сохраняем отдельно: по ним ищется точная фраза исходного запроса,
@@ -1375,6 +1430,10 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
                  if respect_codes and not (fr or ft or chtz) and not mail_scope else [])
         thr = min(threshold, config.COS_THRESHOLD_WIDE) if wider else (
             min(threshold, 0.35) if codes else threshold)
+        if definition_term:
+            # один термин даёт честно меньший косинус, чем длинный вопрос: не отправляем
+            # найденные определения в хвост как «слабые»
+            thr = min(thr, config.COS_THRESHOLD_DEFINITION)
         # Один ЧТЗ — одна строка выдачи, и в срезе ЧТЗ, и в общем поиске: пользователь
         # спрашивает «в каком ЧТЗ это описано», а не «какой фрагмент». Иначе 3 чанка ШЛГ01
         # (1413/1411/1408) и 4 чанка ФДС05 вытесняли МВА06 из top-k целиком.
@@ -1398,7 +1457,8 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
                   "dedupe_chtz": dedupe_chtz, "space": space, "section": section,
                   "under": under,
                   "q_lemma_raw": q_lemma_raw, "q_original": q_original,
-                  "has_attachments": has_attachments, "deep": deep}
+                  "has_attachments": has_attachments, "deep": deep,
+                  "definition_term": definition_term}
         if codes:
             # кодовой части — 40 % слотов: расширение до 70 % поднимало в топ реестры ФР
             # («Реестр ФР: СКЛ05 …»), потому что код у них в заголовке повторяется чаще
@@ -1435,6 +1495,32 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
             hits = _hybrid_once(con, query, k, codes=None, **params)
         if not hits and codes:
             hits = _hybrid_once(con, query, k, codes=None, **params)
+        # Кросс-язык: запрос переведён на язык корпуса (81% корпуса — английский).
+        # Второй проход по переводу и слияние по позициям: русская формулировка находит
+        # свои фрагменты, английская — свои, а не «или одно, или другое».
+        alt_query = qp.get("alt_query")
+        if alt_query and str(alt_query).strip().lower() != str(query).strip().lower():
+            alt_params = dict(params)
+            alt_params["q_lemma_raw"] = textutil.lemmatize(alt_query)
+            alt_params["q_original"] = alt_query
+            if definition_term:
+                # буст определения считаем по своему термину: в английском проходе
+                # определение стоит рядом с английским термином, а не с русским
+                alt_params["definition_term"] = alt_query
+            try:
+                hits_alt = _hybrid_once(con, alt_query, k, codes=None, **alt_params)
+            except Exception as exc:               # noqa: BLE001 — второй проход не критичен
+                hits_alt = []
+                print(f"кросс-язык: проход по переводу не удался "
+                      f"({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
+            if hits_alt:
+                # глубина слияния — как у основного прохода (cap), а не размер страницы:
+                # иначе «искать далее» у кросс-язычного запроса отдавала бы только первую
+                # страницу, потому что deep-лента схлопывалась до k
+                hits = _merge_by_rank([hits, hits_alt], max(k, deep or k),
+                                      per_doc_limit=per_doc)
+                LAST_PLAN["merged"] = True
+                LAST_PLAN["alt_hits"] = len(hits_alt)
         if wider:
             # «шире» = ниже порог (уже в thr) + соседние фрагменты документа, прикреплённые
             # К СВОЕЙ карточке (`neighbours`), а не отдельными слотами ленты: иначе сосед с

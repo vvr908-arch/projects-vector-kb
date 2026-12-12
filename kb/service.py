@@ -1615,6 +1615,7 @@ def find(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
            "limit": info.get("limit"), "next_offset": info.get("next_offset"),
            "exhausted": info.get("exhausted"),
            "wider": bool(wider),
+           "plan": dict(search.LAST_PLAN),
            "raw": hits if raw else None}
     _cache_put(_search_cache, key, {k2: v for k2, v in out.items() if k2 != "raw"})
     return out

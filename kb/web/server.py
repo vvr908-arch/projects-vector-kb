@@ -28,8 +28,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .. import (config, embed, enrich_links, exclusions, jobs, overrides, service,
-                setup_check, source_ingest, source_registry, store)
+from .. import (config, embed, enrich_links, exclusions, jobs, overrides, search,
+                service, setup_check, source_ingest, source_registry, store)
 
 STATIC_DIR = Path(__file__).with_name("static")
 DEFAULT_PORT = int(os.environ.get("KB_WEB_PORT") or 8770)
@@ -646,7 +646,8 @@ class Handler(BaseHTTPRequestHandler):
             # в ленте это должно быть видно, а не выглядеть как полный ответ
             degraded = any(h.get("degraded") for h in raw)
             if not _sse_send(self, "hits", {"hits": hits, "ms": t_search,
-                                            "cached": False, "degraded": degraded}):
+                                            "cached": False, "degraded": degraded,
+                                            "plan": dict(search.LAST_PLAN)}):
                 return
             if not _sse_send(self, "stage", {"stage": "synth", "found": len(raw)}):
                 return

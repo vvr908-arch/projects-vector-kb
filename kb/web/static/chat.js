@@ -301,6 +301,17 @@ function setWho(msg, text) {
   if (who) who.textContent = text;
 }
 
+// Как база поняла запрос: режим «определение» и перевод (кросс-язык). Показываем это
+// рядом с числом фрагментов — иначе непонятно, почему выдача изменилась после
+// переформулировки вопроса.
+function planNote(plan) {
+  if (!plan) return '';
+  const bits = [];
+  if (plan.intent === 'definition' && plan.term) bits.push('определение: «' + plan.term + '»');
+  if (plan.translated && plan.alt_query) bits.push('перевод: «' + plan.alt_query + '»');
+  return bits.length ? ' · ' + bits.join(' · ') : '';
+}
+
 function stageLine(msg, label) {
   const wrap = el('div', 'bubble');
   const line = el('div', 'stage');
@@ -360,7 +371,7 @@ async function searchOnly(query, msg) {
     data.from = state.from;
     data.to = state.to;
     setWho(msg, `${data.hits.length} фрагм. · ${(data.ms / 1000).toFixed(2)} с${data.cached ? ' · из кэша' : ''}` +
-      (data.degraded ? ' · только лексика: нет векторов' : ''));
+      (data.degraded ? ' · только лексика: нет векторов' : '') + planNote(data.plan));
     msg.appendChild(fragsBlock(data));
     // режим «целиком» применяем ПОСЛЕ вставки в DOM: раньше вызов шёл из fragsBlock,
     // когда блока ещё не было в документе, и новые ответы приходили обрезанными
@@ -398,7 +409,7 @@ function askStream(query, msg, stageText) {
     const d = JSON.parse(ev.data);
     if (pending.parentElement) pending.remove();
     setWho(msg, `${d.hits.length} фрагм. · ${(d.ms / 1000).toFixed(2)} с · синтез` +
-      (d.degraded ? ' · только лексика: нет векторов' : ''));
+      (d.degraded ? ' · только лексика: нет векторов' : '') + planNote(d.plan));
     d.from = state.from;
     d.to = state.to;
     // при переключении «Фрагменты → Синтез» выдача уже на экране: второй такой же
