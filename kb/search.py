@@ -1361,27 +1361,44 @@ def _trace_id() -> int:
 
 
 def _merge_by_rank(lists: list[list[dict]], k: int,
-                   per_doc_limit: int = 6) -> list[dict]:
+                   per_doc_limit: int = 6, def_terms: list[str | None] | None = None,
+                   boost: float = 0.0) -> list[dict]:
     """Слить выдачи нескольких проходов (разные формулировки запроса) по RRF.
 
     Кросс-языковые проходы отвечают на один вопрос разными словами, и их косинусы
     несопоставимы (русский термин против английского в англоязычном корпусе) —
     сливаем по позициям, как в основном ранжировании. Лимит на документ общий:
     иначе один документ занимает все слоты сразу из двух проходов.
+
+    `def_terms` — термин определения для каждого прохода (или None): буст «здесь
+    определение» применяется и на слиянии, иначе второй языковой проход вытеснял
+    найденное определение из головы выдачи.
     """
     scores: dict[int, float] = {}
-    by_id: dict[int, dict] = {}
-    for hits in lists:
+    by_id: dict[int, tuple[dict, int]] = {}
+    for idx, hits in enumerate(lists):
         for rank, h in enumerate(hits or []):
             cid = h.get("id")
             if cid is None:
                 continue
             scores[cid] = scores.get(cid, 0.0) + 1.0 / (config.RRF_K + rank + 1)
-            by_id.setdefault(cid, h)
+            by_id.setdefault(cid, (h, idx))
+    if def_terms and boost:
+        from .query_intent import definition_score
+        for cid in scores:
+            h, idx = by_id[cid]
+            term = def_terms[idx] if idx < len(def_terms) else None
+            if term:
+                d = definition_score(h.get("text") or "", term)
+                if d:
+                    scores[cid] += boost * d
     per_doc: dict[tuple, int] = {}
     out: list[dict] = []
-    for cid, _score in sorted(scores.items(), key=lambda kv: -kv[1]):
-        h = by_id[cid]
+    # tie-breaker по id: при равных баллах порядок не должен зависеть от того, каким
+    # проходом фрагмент найден первым, иначе один и тот же вопрос на разных языках
+    # давал бы разный порядок выдачи
+    for cid, _score in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0])):
+        h = by_id[cid][0]
         key = (h.get("source"), h.get("doc_id"))
         if per_doc.get(key, 0) >= per_doc_limit:
             continue
@@ -1495,32 +1512,49 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
             hits = _hybrid_once(con, query, k, codes=None, **params)
         if not hits and codes:
             hits = _hybrid_once(con, query, k, codes=None, **params)
-        # Кросс-язык: запрос переведён на язык корпуса (81% корпуса — английский).
-        # Второй проход по переводу и слияние по позициям: русская формулировка находит
-        # свои фрагменты, английская — свои, а не «или одно, или другое».
-        alt_query = qp.get("alt_query")
-        if alt_query and str(alt_query).strip().lower() != str(query).strip().lower():
+        # Кросс-язык (симметричный режим): запрос переводится на каждый язык корпуса,
+        # кроме своего, и все проходы сливаются по позициям. Английский вопрос получает
+        # русский проход, русский — английский, поэтому структура выдачи одинакова и ни
+        # один источник не отбрасывается (пропадание материалов недопустимо).
+        alts = [a for a in (qp.get("alt_queries") or []) if str(a.get("query") or "").strip()]
+        if not alts and qp.get("alt_query"):
+            alts = [{"lang": qp.get("target_lang"), "query": qp["alt_query"]}]
+        extra: list[list[dict]] = []
+        extra_terms: list[str | None] = []
+        for alt in alts:
+            alt_query = str(alt.get("query") or "").strip()
+            if not alt_query or alt_query.lower() == str(query).strip().lower():
+                continue
             alt_params = dict(params)
             alt_params["q_lemma_raw"] = textutil.lemmatize(alt_query)
             alt_params["q_original"] = alt_query
             if definition_term:
-                # буст определения считаем по своему термину: в английском проходе
+                # буст определения считаем по термину своего языка: в английском проходе
                 # определение стоит рядом с английским термином, а не с русским
                 alt_params["definition_term"] = alt_query
             try:
                 hits_alt = _hybrid_once(con, alt_query, k, codes=None, **alt_params)
-            except Exception as exc:               # noqa: BLE001 — второй проход не критичен
+            except Exception as exc:               # noqa: BLE001 — проход не критичен
                 hits_alt = []
-                print(f"кросс-язык: проход по переводу не удался "
+                print(f"кросс-язык: проход «{alt_query}» не удался "
                       f"({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
             if hits_alt:
-                # глубина слияния — как у основного прохода (cap), а не размер страницы:
-                # иначе «искать далее» у кросс-язычного запроса отдавала бы только первую
-                # страницу, потому что deep-лента схлопывалась до k
-                hits = _merge_by_rank([hits, hits_alt], max(k, deep or k),
-                                      per_doc_limit=per_doc)
-                LAST_PLAN["merged"] = True
-                LAST_PLAN["alt_hits"] = len(hits_alt)
+                extra.append(hits_alt)
+                # термин определения именно этого прохода: списки extra и extra_terms
+                # обязаны идти вровень, иначе буст применится к чужому термину
+                extra_terms.append(alt_query if definition_term else None)
+                LAST_PLAN.setdefault("passes_detail", []).append(
+                    {"lang": alt.get("lang"), "query": alt_query, "hits": len(hits_alt)})
+        if extra:
+            # глубина слияния — как у основного прохода (cap), а не размер страницы:
+            # иначе «искать далее» у кросс-язычного запроса отдавала бы только первую
+            # страницу, потому что deep-лента схлопывалась до k
+            def_terms = [definition_term or None] + extra_terms
+            hits = _merge_by_rank([hits] + extra, max(k, deep or k),
+                                  per_doc_limit=per_doc, def_terms=def_terms,
+                                  boost=float(config.definition_intent().get("boost") or 0.05))
+            LAST_PLAN["merged"] = True
+            LAST_PLAN["alt_hits"] = sum(len(x) for x in extra)
         if wider:
             # «шире» = ниже порог (уже в thr) + соседние фрагменты документа, прикреплённые
             # К СВОЕЙ карточке (`neighbours`), а не отдельными слотами ленты: иначе сосед с

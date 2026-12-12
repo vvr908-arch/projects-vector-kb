@@ -30,7 +30,7 @@ import re
 import threading
 import time
 
-from . import config, embed, project_config
+from . import config, embed, project_config, textutil
 
 # --- кэш планов и переводов ---------------------------------------------------
 _PLAN_CACHE: dict[tuple[str, bool], dict] = {}
@@ -181,13 +181,120 @@ def _clean_translation(raw: str) -> str:
     return t[:200]
 
 
+# --- словарь терминов и обратные пары ----------------------------------------
+
+def _singular(text: str) -> str:
+    """Грубое единственное число для ключа словаря (не для запроса!).
+
+    Нужно только чтобы «theories of change» и «theory of change», «impact assessments»
+    и «impact evaluation» склеивались в один ключ канонического соответствия. Для
+    английского лемматизатора в проекте нет, поэтому правило простое и осторожное.
+    """
+    out = []
+    for w in (text or "").split():
+        low = w
+        if len(low) > 4 and low.endswith("ies"):
+            low = low[:-3] + "y"
+        elif len(low) > 5 and low.endswith("sses"):
+            low = low[:-2]
+        elif len(low) > 3 and low.endswith("s") and not low.endswith(("ss", "us", "is", "os")):
+            low = low[:-1]
+        out.append(low)
+    return " ".join(out)
+
+
+def _pair_key(text: str) -> str:
+    return _singular(_norm(textutil.lemmatize(text or "")))
+
+
+def _term_map() -> dict:
+    raw = config.cross_language().get("term_map") or {}
+    return {str(k).strip().lower(): str(v).strip() for k, v in raw.items()
+            if str(k).strip() and str(v).strip()}
+
+
+def _term_map_lookup(text: str, target: str) -> str | None:
+    """Ручной канон из профиля: «logframe» ↔ «логико-структурная матрица»."""
+    t = _norm(text)
+    for key, value in _term_map().items():
+        if detect_lang(key) == target and _norm(value) == t:
+            return key
+        if detect_lang(value) == target and _norm(key) == t:
+            return value
+    return None
+
+
+def _pairs_path():
+    return project_config.data_dir() / "cache" / "query_pairs.json"
+
+
+def _pairs_read() -> dict:
+    try:
+        return json.loads(_pairs_path().read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _pair_lookup(text: str, lang: str, target: str) -> str | None:
+    """Обратная пара: перевод, уже принятый однажды, важнее нового перевода модели.
+
+    Это и даёт воспроизводимость: «theory of change» → «теория изменений» запоминается,
+    и русский вопрос вернёт именно «theory of change», а не «theories of change».
+    """
+    rec = _pairs_read().get(f"{lang}|{_pair_key(text)}")
+    if isinstance(rec, dict):
+        val = rec.get(target)
+        if val:
+            return str(val)
+    return None
+
+
+def _pair_store(src: str, src_lang: str, dst: str, dst_lang: str) -> None:
+    path = _pairs_path()
+    data = _pairs_read()
+    rec = {src_lang: src, dst_lang: dst, "ts": time.time()}
+    data[f"{src_lang}|{_pair_key(src)}"] = rec
+    data[f"{dst_lang}|{_pair_key(dst)}"] = rec
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=0), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _canonical(text: str) -> str:
+    """Каноническая форма термина из словаря (по леммам, а не по точному тексту).
+
+    «теории изменений» → «теория изменений», «логико-структурной матрицы» →
+    «логико-структурная матрица». Без этого один и тот же вопрос в разных падежах
+    уходил в векторный поиск разными строками, и выдача расходилась.
+    """
+    key = _pair_key(text)
+    for k, v in _term_map().items():
+        if _pair_key(v) == key:
+            return v
+        if _pair_key(k) == key:
+            return k
+    return text
+
+
 def translate(text: str, target: str, source_lang: str) -> str | None:
     """Перевести запрос на язык корпуса. Кэш на диске + в памяти; None при сбое.
 
-    Сбой перевода не должен ломать поиск: возвращаем None, вызывающий код ищет
-    только по исходной формулировке.
+    Порядок источников перевода: ручной словарь профиля → принятая ранее пара →
+    модель. Сбой перевода не должен ломать поиск: возвращаем None, вызывающий код
+    ищет только по исходной формулировке.
     """
     cfg = config.cross_language()
+    mapped = _term_map_lookup(text, target)
+    if mapped and _norm(mapped) != _norm(text):
+        _pair_store(text, source_lang, mapped, target)
+        return mapped
+    paired = _pair_lookup(text, source_lang, target)
+    if paired and _norm(paired) != _norm(text):
+        return paired
     key = (_norm(text), target, str(cfg.get("model") or ""))
     now = time.time()
     with _LOCK:
@@ -206,9 +313,11 @@ def translate(text: str, target: str, source_lang: str) -> str | None:
         # запас по токенам: у моделей с рассуждением они уходят в reasoning, и при
         # малом лимите content приходит пустым (finish_reason=length)
         val = ""
-        for attempt in range(2):
+        for attempt in range(3):
+            # 2000 токенов: у reasoning-моделей рассуждение нестабильно и иногда съедает
+            # весь лимит (finish=length, content=None) — тогда перевода просто нет
             res = embed.chat(_translation_prompt(text, target, source_lang),
-                             model=model, max_tokens=1000,
+                             model=model, max_tokens=2000,
                              temperature=0.0 if attempt == 0 else 0.3)
             val = _clean_translation(res.get("content") or "")
             if val:
@@ -219,6 +328,7 @@ def translate(text: str, target: str, source_lang: str) -> str | None:
         return None
     if not val or _norm(val) == _norm(text):
         return None
+    _pair_store(text, source_lang, val, target)
     with _LOCK:
         _TRANSLATE_CACHE[key] = (val, now)
         if len(_TRANSLATE_CACHE) > _CACHE_MAX:
@@ -279,21 +389,32 @@ def plan(query: str, *, force: bool | None = None) -> dict:
         det["reason"] = det.get("reason") or "включено принудительно"
     if det["intent"] != "definition":
         det["term"] = ""
+    if det["term"]:
+        # падежную форму приводим к канону словаря: «теории изменений» → «теория изменений»
+        det["term"] = _canonical(det["term"])
 
     lang = detect_lang(q)
-    target = str(cl.get("target_lang") or "en").lower()
-    alt = None
-    translated = False
+    # Языки корпуса: запрос переводится на каждый, кроме своего. Режим симметричный
+    # (A): и русский запрос получает английский проход, и английский — русский, поэтому
+    # структура поиска одинакова для любого языка, а источники не отбрасываются.
+    langs = [str(x).strip().lower() for x in (cl.get("languages") or []) if str(x).strip()]
+    if not langs:
+        langs = [str(cl.get("target_lang") or "en").lower()]
+    target = langs[0] if langs else "en"
     apply_to = str(cl.get("apply_to") or "all").lower()
-    want_cross = bool(cl.get("enabled", True)) and lang != "other" and lang != target
-    if want_cross and apply_to == "definition" and det["intent"] != "definition":
-        want_cross = False
-    if want_cross:
-        base = det["term"] if det["intent"] == "definition" and det["term"] else q
-        alt = translate(base, target, lang)
-        translated = bool(alt)
+    base = det["term"] if det["intent"] == "definition" and det["term"] else q
+    alts: list[dict] = []
+    if bool(cl.get("enabled", True)) and not (
+            apply_to == "definition" and det["intent"] != "definition"):
+        for tgt in dict.fromkeys(langs):          # порядок как в профиле, без дублей
+            if tgt == lang:
+                continue                          # запрос уже на этом языке
+            tr = translate(base, tgt, lang)
+            if tr and _norm(tr) != _norm(base):
+                alts.append({"lang": tgt, "query": tr})
+    alt = alts[0]["query"] if alts else None
 
-    search_query = det["term"] if det["intent"] == "definition" and det["term"] else q
+    search_query = det["term"] if det["intent"] == "definition" and det["term"] else _canonical(q)
     out = {"intent": det["intent"],
            "term": det["term"],
            "query": search_query,
@@ -301,7 +422,8 @@ def plan(query: str, *, force: bool | None = None) -> dict:
            "lang": lang,
            "target_lang": target,
            "alt_query": alt,
-           "translated": translated,
+           "alt_queries": alts,
+           "translated": bool(alts),
            "reason": det.get("reason") or "",
            "wrapped": det.get("wrapped") or ""}
     with _LOCK:
