@@ -66,6 +66,22 @@ export const sourceLabel = (s) => {
   return SOURCE_LABELS[s] || raw || '—';
 };
 
+// Короткая подпись для чипов фильтра: у источников, чьё имя собрано как
+// «01 Методические рекомендации · 01.3 Российские фонды», в плашку идёт только
+// нижний уровень — иначе строка фильтров не влезает в экран. Полное имя остаётся
+// в подсказке (title) и в дереве. (sourceShort занят сокращёнными кодами ниже.)
+export const sourceLeaf = (item) => {
+  const full = String((item && (item.label || item.name)) || sourceLabel(item && item.source) || '');
+  const parts = full.split(/\s+·\s+/);
+  return parts.length > 1 ? parts[parts.length - 1] : full;
+};
+
+// Алфавитный порядок источников (естественный: 2 раньше 10, «ё» рядом с «е»).
+export const sourceSort = (a, b) => {
+  const name = (x) => String((x && (x.label || x.name)) || sourceLabel(x && x.source) || '');
+  return name(a).localeCompare(name(b), 'ru', { numeric: true, sensitivity: 'base' });
+};
+
 export const SOURCE_SHORT = {
   chtz: 'ЧТЗ', pmi: 'ПМИ', master: 'МАСТЕР', confluence: 'CONF', chat: 'ЧАТ',
   email: 'ПОЧТА', email_thread: 'ПОЧТА·Ц', meeting: 'ВСТРЕЧА',

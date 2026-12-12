@@ -67,7 +67,12 @@ def _is_header(line: str) -> bool:
         return False
     low = s.lower().strip(" .:")
     if NUMBERED.match(s) and len(s) < 90:
-        return True
+        # «64.4 in 2009 to 43.4 in 2013).6» — это предложение, а не пункт: после номера
+        # идёт строчное слово или строка кончается цифрой в скобках
+        num = re.match(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)", s)
+        rest = s[num.end():].strip() if num else ""
+        if rest[:1].isupper() and not re.search(r"\)\s*\d", s):
+            return True
     if any(low.startswith(h) or low == h for h in HEADER_HINTS):
         return True
     # КАПС-строка без точки — почти наверняка заголовок

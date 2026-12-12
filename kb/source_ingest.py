@@ -266,10 +266,32 @@ def row_text(record: dict) -> str:
         pairs.append(f"{name}: {value}" if name else value)
     if not pairs:
         return ""
-    body = " | ".join(pairs)
+    body = "\n".join(pairs)
     where = (f"Лист «{record['sheet']}», строка {record['row_no']}" if record.get("sheet")
              else f"строка {record['row_no']}")
     return f"{where}\n{body}"
+
+
+_NAME_COL = re.compile(r"назван|наимен|тема|заголов|title|name", re.I)
+
+
+def _row_name(record: dict) -> str:
+    """Человеческое имя строки — в заголовок фрагмента.
+
+    Берётся значение колонки «Название/Наименование/Тема/Title», иначе первые два
+    непустых значения без чисел и адресов. Без этого все фрагменты листа получали
+    один и тот же заголовок «книга · лист», и по дереву источника нельзя было понять,
+    где какая запись.
+    """
+    header = record.get("header") or []
+    cells = record.get("cells") or []
+    for i, name in enumerate(header):
+        if i < len(cells) and cells[i] and _NAME_COL.search(str(name)):
+            return _cell(cells[i])[:120]
+    parts = [c for c in (_cell(c) for c in cells)
+             if c and not _NUM_RE.match(c)
+             and not c.lower().startswith(("http://", "https://"))]
+    return " — ".join(parts[:2])[:120]
 
 
 def file_date(path: Path) -> str:
@@ -396,16 +418,43 @@ def _text_links(text: str) -> list[dict]:
     return out
 
 
+def _urls_in_text(text: str) -> list[dict]:
+    """Гиперссылки, напечатанные в самом тексте фрагмента.
+
+    PDF часто печатает адрес строкой (а не аннотацией), причём с разрывом после схемы:
+    «https: //www.weforum.org/…». Без этой функции такие адреса терялись: в метаданных
+    оставались только аннотации PDF и ссылки из книги-реестра.
+    """
+    fixed = re.sub(r"(https?)\s*:\s*/\s*/\s*", r"\1://", text or "", flags=re.I)
+    fixed = re.sub(r"(?<![:/\w])www\.", "https://www.", fixed, flags=re.I)
+    out: list[dict] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"https?://[^\s<>\"'«»()\[\]]+", fixed, flags=re.I):
+        url = m.group(0).rstrip(".,;:!?»\"')]")
+        if len(url) < 12 or url.lower() in seen:
+            continue
+        seen.add(url.lower())
+        out.append({"url": url, "text": ""})
+    return out
+
+
 def _xlsx_links(path: Path) -> list[dict]:
     try:
         from openpyxl import load_workbook
     except ImportError:
         return []
     out: list[dict] = []
+    # ВАЖНО: read_only=True не отдаёт cell.hyperlink — openpyxl в этом режиме не парсит
+    # связи листа, и все ссылки книги молча терялись (в файле их 92, в индексе 0).
+    # Читаем обычным режимом; для очень больших книг откатываемся на read_only.
+    book = None
     try:
-        book = load_workbook(str(path), read_only=True, data_only=True)
+        book = load_workbook(str(path), data_only=True)
     except Exception:                            # noqa: BLE001
-        return []
+        try:
+            book = load_workbook(str(path), read_only=True, data_only=True)
+        except Exception:                        # noqa: BLE001
+            return []
     try:
         for sheet in book.worksheets:
             for row in sheet.iter_rows(values_only=False):
@@ -465,6 +514,675 @@ def links_for_text(links: list[dict], text: str) -> list[dict]:
 
 # --------------------------------------------------------------------------- чанкование
 
+_DOCS_REG: dict | None = None
+
+
+def _docs_registry() -> dict:
+    """Реестр документов (kb/data/docs_registry.json): имя файла → название/авторы/ссылка.
+
+    Собирается из книги-реестра проекта. Нужен, чтобы фрагмент назывался человеческим
+    названием документа, а не первыми строками шапки PDF.
+    """
+    global _DOCS_REG
+    if _DOCS_REG is None:
+        import json
+        path = config.KB_DIR / "docs_registry.json"
+        try:
+            _DOCS_REG = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except ValueError:
+            _DOCS_REG = {}
+    return _DOCS_REG
+
+
+def _doc_title(path: Path, pages: list[tuple[int, str]]) -> str:
+    """Человеческое название документа для заголовка фрагмента.
+
+    Порядок: метаданные PDF (Title) → первая содержательная строка первой страницы →
+    имя файла. Без этого все фрагменты назывались транслитом имени файла.
+    """
+    try:
+        import pymupdf
+        with pymupdf.open(str(path)) as doc:
+            meta = _cell((doc.metadata or {}).get("title"))
+        if len(meta) >= 8 and not meta.lower().endswith((".pdf", ".docx")):
+            return meta[:180]
+    except Exception:                            # noqa: BLE001 — метаданные не критичны
+        pass
+    for _pi, block in pages[:1]:
+        parts: list[str] = []
+        for line in block.split("\n")[:14]:
+            s = _cell(line)
+            if not s or _NUM_RE.match(s) or s.lower().startswith(("http://", "https://")):
+                continue
+            if len(s) > 180:
+                break
+            parts.append(s)
+            joined_now = " ".join(parts)
+            # заголовок в PDF часто разбит на 3-4 строки: останавливаемся, когда
+            # набралось осмысленное целое (знаки препинания/длина), а не после первой
+            if (len(joined_now) >= 70 and s[-1] in ".!?:»") or len(joined_now) >= 160 \
+                    or len(parts) >= 5:
+                break
+        joined = " ".join(parts).strip(" .,;:-—")
+        if len(joined) >= 12:
+            return joined[:180]
+    return path.stem[:180]
+
+
+_MORPH = None
+
+
+def _morph_known(word: str) -> bool:
+    """Есть ли слово в морфологическом словаре (pymorphy3), с ленивой загрузкой."""
+    global _MORPH
+    try:
+        if _MORPH is None:
+            import pymorphy3
+            _MORPH = pymorphy3.MorphAnalyzer()
+        return bool(_MORPH.word_is_known(word.lower()))
+    except Exception:                            # noqa: BLE001 — словарь не критичен
+        return False
+
+
+_OWN_LINKS: dict | None = None
+
+
+def _own_page_links() -> dict:
+    """Ручные ссылки по страницам: kb/data/doc_page_links.json.
+
+    Нужны там, где адрес есть только на картинке (карта, схема, скриншот):
+    текстового слоя у такой страницы нет, OCR в конвейере не запускается, и ссылка
+    иначе теряется совсем. Формат: {"файл.pdf": {"4": ["http://…"]}}.
+    """
+    global _OWN_LINKS
+    if _OWN_LINKS is None:
+        import json
+        path = config.KB_DIR / "doc_page_links.json"
+        try:
+            _OWN_LINKS = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except ValueError:
+            _OWN_LINKS = {}
+    return _OWN_LINKS
+
+
+def _trim_partial_url(text: str) -> str:
+    """Убрать обрывок адреса на конце текста (следствие разреза по лимиту).
+
+    «…Principles. https» — это не текст, а половина ссылки: оставлять её бессмысленно.
+    """
+    m = re.search(r"\s(\S+)$", text or "")
+    if not m:
+        return text
+    token = m.group(1)
+    if not re.match(r"^(?:https?|www\.)", token, re.I):
+        return text
+    tail = re.sub(r"^(?:https?://?|https?:?/*|www\.)", "", token, flags=re.I)
+    if len(tail) < 8 or "." not in tail:
+        return text[:m.start()].rstrip()
+    return text
+
+
+_MARKER_RE = re.compile(r"^\s*(?:\d{1,2}[.)]|[IVXLC]{1,6}[.)]|[а-яёa-z][.)]|\(\d{1,2}\))\s*$", re.I)
+_TAIL_MARKER_RE = re.compile(r"^(.*[.!?…»\"])\s+((?:\d{1,2}|[IVXLC]{1,6})[.)])$")
+
+
+def _glue_list_markers(text: str) -> str:
+    """Приклеить номер пункта к его тексту.
+
+    В PDF номер пункта стоит отдельно: «IV.» на одной строке, текст пункта — на
+    следующей; либо номер висит в конце предыдущей строки («…they are working. 2.»).
+    Нарезчик считает такую строку заголовком и оставляет номер в конце предыдущего
+    фрагмента, а текст пункта уезжает в следующий. Склеиваем до нарезки.
+    """
+    lines = text.split("\n")
+    prepared: list[str] = []
+    for raw in lines:
+        cur = raw.rstrip()
+        m = _TAIL_MARKER_RE.match(cur.strip())
+        if m and not _MARKER_RE.match(cur.strip()):
+            prepared.append(m.group(1))
+            prepared.append(m.group(2))
+            continue
+        prepared.append(cur)
+    out: list[str] = []
+    i = 0
+    while i < len(prepared):
+        cur = prepared[i].rstrip()
+        if _MARKER_RE.match(cur) and i + 1 < len(prepared) and prepared[i + 1].strip():
+            out.append(f"{cur.strip()} {prepared[i + 1].strip()}")
+            i += 2
+            continue
+        out.append(cur)
+        i += 1
+    return "\n".join(out)
+
+
+def _move_dangling_markers(chunks: list) -> None:
+    """Не оставлять номер пункта в конце фрагмента без его текста.
+
+    Бывает, что лимит нарезки попадает ровно перед пунктом списка: фрагмент кончается
+    «…работают. 2.», а текст пункта идёт следующим фрагментом. Переносим маркер к его
+    тексту — тогда нумерация в выдаче читается правильно.
+    """
+    if len(chunks) < 2:
+        return
+    tail_re = re.compile(r"\s((?:\d{1,2}|[IVXLC]{1,6})[.)])$")
+    for i in range(len(chunks) - 1):
+        cur, nxt = chunks[i], chunks[i + 1]
+        body = ((cur.get("text") if isinstance(cur, dict) else str(cur)) or "").rstrip()
+        next_body = ((nxt.get("text") if isinstance(nxt, dict) else str(nxt)) or "").lstrip()
+        if not body or not next_body:
+            continue
+        m = tail_re.search(body)
+        if not m:
+            continue
+        if not re.search(r"[.!?\u2026\u00bb\"]\s*$", body[:m.start()]):
+            continue
+        marker = m.group(1)
+        if isinstance(cur, dict):
+            cur["text"] = body[:m.start()].rstrip()
+        if isinstance(nxt, dict):
+            nxt["text"] = marker + " " + next_body
+
+
+_TOK = {"tk": None}
+
+
+def _tok_len(text: str) -> int:
+    """Токенов в тексте по токенизатору bge-m3 (окно модели — 512)."""
+    if not text:
+        return 0
+    if _TOK["tk"] is None:
+        try:
+            from tokenizers import Tokenizer
+            from . import config
+            path = config.BASE / "models" / "bge-m3-onnx" / "tokenizer.json"
+            _TOK["tk"] = Tokenizer.from_file(str(path)) if path.exists() else False
+        except Exception:                       # noqa: BLE001 — считаем приблизительно
+            _TOK["tk"] = False
+    tk = _TOK["tk"]
+    if tk:
+        try:
+            return len(tk.encode(text).ids)
+        except Exception:                       # noqa: BLE001
+            pass
+    # приблизительно: кириллица плотнее латиницы
+    cyr = sum(1 for c in text if "а" <= c.lower() <= "я" or c.lower() == "ё")
+    return int((len(text) - cyr) / 4 + cyr / 2.7) + 1
+
+
+_SENT_RE = re.compile(r"[^.!?…]*(?:[.!?…]+[»\"”')\]]*\s*|$)")
+_COMMON_STARTERS = {"the", "this", "these", "those", "in", "it", "as", "a", "an", "and", "for",
+                    "we", "our", "they", "to", "on", "at", "by", "with", "but", "if", "when",
+                    "while", "from", "there", "their", "its", "also", "both", "each", "such",
+                    "most", "many", "all", "one", "two"}
+
+_HEAD_LINE = re.compile(r"^\s*(?:\d+(?:\.\d+)+\.?|\d{1,2}[.)]|[IVXLC]{1,6}[.)])\s+\S")
+
+
+def _looks_like_heading(line: str) -> bool:
+    s = (line or "").strip()
+    if not s or len(s) > 120:
+        return False
+    if _HEAD_LINE.match(s):
+        return True
+    if s.endswith((".", "!", "?", ":", ";", ",")):
+        return False
+    if s.isupper() and len(s) > 3:
+        return True
+    words = s.split()
+    # строки PDF часто короткие и без точки — «до 5 слов» отсекает обычное продолжение фразы
+    if len(words) <= 2:
+        return bool(_HEAD_LINE.match(s)) or s.isupper()
+    if not s[:1].isupper():
+        return False
+    if words[0].lower().strip(",.") in _COMMON_STARTERS:
+        return False        # «These», «In», «The» — начало обычной фразы, не заголовок
+    return len(words) <= 5
+
+
+def _sentences(text: str) -> list[str]:
+    out = [s for s in _SENT_RE.findall(text) if s.strip()]
+    return out or [text]
+
+
+def _hard_split(text: str, max_tokens: int) -> list[str]:
+    """Одно предложение длиннее лимита — режем по словам."""
+    words, parts, cur, cur_tok = text.split(" "), [], [], 0
+    for w in words:
+        wt = _tok_len(w) + 1
+        if cur and cur_tok + wt > max_tokens:
+            parts.append(" ".join(cur))
+            cur, cur_tok = [w], wt
+        else:
+            cur.append(w)
+            cur_tok += wt
+    if cur:
+        parts.append(" ".join(cur))
+    return parts
+
+
+def _tail_overlap(text: str, limit: int = 80) -> str:
+    """Хвост фрагмента для перекрытия: целое предложение или, если оно длинное, кусок по словам.
+
+    Раньше брали только целое последнее предложение: если оно было длиннее лимита,
+    перекрытия не появлялось вовсе (так пропадала треть стыков).
+    """
+    text = (text or "").strip()
+    if not text:
+        return ""
+    tail = ""
+    for sent in reversed(_sentences(text)):
+        cand = (sent + tail).strip()
+        if _tok_len(cand) <= limit:
+            tail = cand
+            continue
+        if tail:
+            break
+        acc = ""
+        for word in reversed(sent.split()):
+            cand2 = (word + " " + acc).strip()
+            if _tok_len(cand2) > limit:
+                break
+            acc = cand2
+        tail = acc
+        break
+    return tail
+
+
+def _overlap_chunks(chunks: list, overlap: int = 80) -> None:
+    """Перекрытие между соседними фрагментами одного документа.
+
+    Нарезчик кладёт границу там, где кончился лимит: конец предыдущего фрагмента и
+    начало следующего стыкуются «встык», и общий кусок текста теряется. Добавляем в
+    начало следующего фрагмента последнее предложение предыдущего (до overlap токенов).
+    Не добавляем, если новый фрагмент начинается с заголовка раздела — иначе заголовок
+    и вводная фраза дублировались бы в обеих частях.
+    """
+    if len(chunks) < 2:
+        return
+    for i in range(1, len(chunks)):
+        prev, cur = chunks[i - 1], chunks[i]
+        if not (isinstance(prev, dict) and isinstance(cur, dict)):
+            continue
+        if prev.get("page") is None or cur.get("page") is None:   # только PDF
+            continue
+        prev_text = (prev.get("text") or "").rstrip()
+        cur_text = (cur.get("text") or "").lstrip()
+        if not prev_text or not cur_text:
+            continue
+        # предыдущий фрагмент кончился на середине фразы — следующий её продолжает
+        continues = not re.search("[" + "\\.\\!\\?\\u2026\\u00bb\\\"" + "]" + r"\s*$", prev_text)
+        first_line = cur_text.split("\n")[0].strip()
+        if not continues and _looks_like_heading(first_line):
+            continue
+        tail = _tail_overlap(prev_text, overlap)
+        if not tail or len(tail) < 40:
+            continue
+        if cur_text[: len(tail) + 10].startswith(tail[:40]):    # уже перекрыто
+            continue
+        cur["text"] = tail + " " + cur_text
+
+
+def _split_long_chunks(chunks: list, max_tokens: int = 450, overlap: int = 80) -> list:
+    """Длинные фрагменты делим на части, укладывающиеся в окно эмбеддера.
+
+    Окно bge-m3 — 512 токенов: у фрагмента на 1900 токенов в вектор попадает четверть
+    текста. Режем по границам предложений на куски ≤ max_tokens и добавляем перекрытие
+    (последнее предложение предыдущей части), чтобы стык читался. Перекрытие не
+    добавляется, если новая часть начинается с заголовка раздела: иначе заголовок
+    дублировался бы в обеих частях.
+    """
+    out: list = []
+    for ch in chunks:
+        text = (ch.get("text") if isinstance(ch, dict) else str(ch)) or ""
+        if _tok_len(text) <= max_tokens:
+            out.append(ch)
+            continue
+        parts: list[str] = []
+        cur: list[str] = []
+        cur_tok = 0
+        for sent in _sentences(text):
+            pieces = _hard_split(sent, max_tokens) if _tok_len(sent) > max_tokens else [sent]
+            for piece in pieces:
+                st = _tok_len(piece)
+                if cur and cur_tok + st > max_tokens:
+                    parts.append("".join(cur).rstrip())
+                    first_line = piece.strip().split("\n")[0]
+                    if _looks_like_heading(first_line):
+                        cur, cur_tok = [], 0
+                    else:
+                        tail = _tail_overlap("".join(cur), overlap)
+                        cur = [tail + " "] if tail.strip() else []   # пробел на стыке
+                        cur_tok = _tok_len(tail)
+                cur.append(piece)
+                cur_tok += st
+        if cur:
+            parts.append("".join(cur).rstrip())
+        parts = [p for p in parts if p.strip()]
+        if len(parts) <= 1:
+            out.append(ch)
+            continue
+        for k, part in enumerate(parts, 1):
+            new = dict(ch) if isinstance(ch, dict) else {"text": part}
+            new["text"] = part
+            out.append(new)
+    return out
+
+
+def _fold_side_table(body: list, page_no: int | None = None, page_h: float = 0.0) -> list:
+    """Собрать боковую таблицу («U Choose At A Glance» на жёлтом фоне) в читаемые строки.
+
+    В таких листах таблица стоит справа от текста, а её ячейки — отдельные блоки PDF:
+    подпись, значение, продолжение значения. Построчный разбор мешал их с текстом:
+    «Local Teen Birth Rate (2013)* year-old females», «43.4 per 1,000 among 15- to 19-».
+    Здесь блоки правой части группируются по вертикали (строка таблицы) и склеиваются
+    как «подпись: значение».
+    """
+    right = [b for b in body if b[0] == "R"]
+    if len(right) < 5:
+        return body
+    lens = sorted(len(b[3].strip()) for b in right)
+    if lens[len(lens) // 2] >= 60:          # это обычная колонка текста, не таблица
+        return body
+    rows: list[list] = []
+    for blk in sorted(right, key=lambda b: (b[1], b[2])):
+        for row in rows:
+            if abs(row[0] - blk[1]) <= 6:
+                row[1].append(blk)
+                break
+        else:
+            rows.append([blk[1], [blk]])
+    lines: list[str] = []
+    for _y, items in rows:
+        items.sort(key=lambda b: b[2])
+        parts = [it[3].strip().replace("\n", " ") for it in items]
+        if len(parts) > 1:
+            lines.append(": ".join([parts[0], " ".join(parts[1:])]))
+            continue
+        one = parts[0]
+        # нижний колонтитул: короткая цифра у самого низа страницы
+        if page_h and _y > page_h * 0.92 and one.strip().isdigit() and len(one.strip()) <= 3:
+            continue
+        if page_no is not None and one.strip() == str(page_no):
+            continue
+        if lines and len(one) <= 14 and ":" not in lines[-1]:
+            lines[-1] = f"{lines[-1]}: {one}"   # значение, оторвавшееся от подписи
+            continue
+        lines.append(one)
+    if len(lines) < 4:
+        return body
+    title = ""
+    if ":" not in lines[0] and len(lines[0].split()) <= 6:
+        title = lines.pop(0)
+    text = (f"Таблица «{title}»:\n" if title else "Таблица:\n") + "\n".join(lines)
+    rest = [b for b in body if b[0] != "R"]
+    y0 = min(b[1] for b in right)
+    return rest + [("F", y0, 0.0, text, 0.0)]
+
+
+def _balance_sentences(chunks: list) -> None:
+    """Не давать фрагменту обрываться на середине предложения.
+
+    Нарезчик режет по лимиту символов, и последняя фраза уезжает в следующий фрагмент
+    половиной («…during the merger of the three CCGs. In» | «addition, …»). Переносим
+    недописанный хвост в начало следующего фрагмента — порядок текста сохраняется,
+    границы становятся смысловыми.
+
+    Двигаем только короткий хвост (до 500 знаков) и только если в текущем фрагменте
+    есть более ранняя граница предложения: иначе можно разорвать фрагмент пополам.
+    """
+    if len(chunks) < 2:
+        return
+    term = re.compile(r"[.!?…][»\"”')\]]*\s")
+    for i in range(len(chunks) - 1):
+        cur = chunks[i]
+        nxt = chunks[i + 1]
+        body = (cur.get("text") if isinstance(cur, dict) else str(cur)) or ""
+        tail = body.rstrip()
+        if not tail or term.search(tail[-2:] + " ") and re.search(r"[.!?…][»\"”')\]]*$", tail):
+            continue
+        # ищем последнюю границу предложения в пределах последних 700 знаков
+        window = tail[-700:]
+        cut = None
+        for m in term.finditer(window):
+            cut = m.end()
+        if not cut:
+            continue
+        split_at = len(tail) - len(window) + cut
+        # не оставляем в конце фрагмента обрывок из одной-двух букв («…further action. a»)
+        m_tail = re.search(r"\s(\S{1,2})$", tail[:split_at].rstrip())
+        if m_tail:
+            split_at = m_tail.start()
+        tail_part = tail[split_at:].strip()
+        if not tail_part or len(tail_part) > 500:
+            continue
+        head_part = tail[:split_at].rstrip()
+        if len(head_part) < 400:
+            continue
+        # вводная строка списка («К задачам относятся:») не должна отрываться от списка
+        first_line = tail_part.split(chr(10))[0].strip() if tail_part else ""
+        if _MARKER_RE.match(first_line) and head_part.endswith(":"):
+            line_start = head_part.rfind(chr(10)) + 1
+            if line_start > 0:
+                split_at = line_start
+                tail_part = tail[split_at:].strip()
+                head_part = tail[:split_at].rstrip()
+        if isinstance(cur, dict):
+            cur["text"] = head_part
+        next_body = (nxt.get("text") if isinstance(nxt, dict) else str(nxt)) or ""
+        if isinstance(nxt, dict):
+            nxt["text"] = (tail_part + " " + next_body.lstrip()).strip()
+
+
+def _pdf_pages_columns(path: Path) -> list[tuple[int, str]]:
+    """Текст PDF по страницам: с учётом колонок и без сносок в теле текста.
+
+    Две вещи, которые ломали связность:
+      • двухколоночная вёрстка — блоки группируются по колонкам (левая/правая/на всю
+        ширину), иначе левая колонка перемешивалась с правой;
+      • сноски внизу страницы — раньше они попадали в поток текста и разрывали
+        предложение на границе страниц. Теперь сноски собираются отдельно и
+        дописываются в конец документа разделом «Сноски и примечания».
+    """
+    try:
+        import pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf              # старый алиас
+        except ImportError:
+            return []
+    try:
+        doc = pymupdf.open(str(path))
+    except Exception:                            # noqa: BLE001 — битый PDF не повод падать
+        return []
+    pages: list[tuple[int, str]] = []
+    footnotes: list[str] = []
+    try:
+        for page in doc:
+            width = float(page.rect.width) or 1.0
+            height = float(page.rect.height) or 1.0
+            mid = width / 2
+            data = page.get_text("dict") or {}
+            blocks: list[tuple[str, float, float, str, float]] = []
+            sizes: dict[float, int] = {}
+            for blk in data.get("blocks") or []:
+                if blk.get("type") != 0:
+                    continue
+                lines = blk.get("lines") or []
+                txt = "\n".join("".join(sp.get("text") or "" for sp in ln.get("spans") or [])
+                                for ln in lines)
+                if not txt.strip():
+                    continue
+                sz = [float(sp.get("size") or 0) for ln in lines
+                      for sp in ln.get("spans") or [] if (sp.get("text") or "").strip()]
+                size = sum(sz) / len(sz) if sz else 0.0
+                key = round(size, 1)
+                sizes[key] = sizes.get(key, 0) + len(txt)
+                x0, y0, x1, _y1 = (float(v) for v in (blk.get("bbox") or (0, 0, 0, 0)))
+                if x1 <= mid + 5:
+                    reg = "L"
+                elif x0 >= mid - 5:
+                    reg = "R"
+                else:
+                    reg = "F"
+                blocks.append((reg, y0, x0, txt, size))
+            if not blocks:
+                continue
+            body_size = max(sizes, key=sizes.get) if sizes else 0.0
+            body: list[tuple[str, float, float, str, float]] = []
+            for blk in blocks:
+                reg, y0, x0, txt, size = blk
+                small = bool(body_size and size and size <= body_size * 0.97)
+                if small and y0 >= height * 0.68 and len(txt.strip()) >= 8:
+                    footnotes.append(txt.strip())          # сноска внизу страницы
+                    continue
+                body.append(blk)
+            if not body:
+                continue
+            body = _fold_side_table(body, page.number + 1, height)
+            has_l = any(b[0] == "L" for b in body)
+            has_r = any(b[0] == "R" for b in body)
+            if not (has_l and has_r):
+                ordered = sorted(body, key=lambda b: (b[1], b[2]))
+            else:
+                ordered = []
+                left: list = []
+                right: list = []
+
+                def flush() -> None:
+                    ordered.extend(sorted(left, key=lambda b: b[1]))
+                    ordered.extend(sorted(right, key=lambda b: b[1]))
+                    left.clear()
+                    right.clear()
+
+                for blk in sorted(body, key=lambda b: (b[1], b[2])):
+                    if blk[0] == "F":
+                        flush()
+                        ordered.append(blk)
+                    elif blk[0] == "L":
+                        left.append(blk)
+                    else:
+                        right.append(blk)
+                flush()
+            raw_text = "\n".join(b[3].strip() for b in ordered if b[3].strip())
+            # типографские пробелы (U+200A и подобные) рвут распознавание адресов
+            raw_text = re.sub("[\u00a0\u2000-\u200d\u202f\u2007]", " ", raw_text)
+            raw_text = re.sub(r"(https?)\s*:\s*/\s*/\s*", r"\1://", raw_text, flags=re.I)
+            text = textutil.normalize(raw_text)
+            if text:
+                pages.append((page.number + 1, text))
+    finally:
+        doc.close()
+    if footnotes and pages:
+        tail = "\n".join(dict.fromkeys(footnotes))     # без повторов между страницами
+        pi, last = pages[-1]
+        pages[-1] = (pi, last + "\n\nСноски и примечания:\n" + tail)
+    return pages
+
+
+def _fix_wrap_hyphens(text: str) -> str:
+    """Склеить слова, разорванные переносом между строками.
+
+    В PDF строка обрывается по ширине колонки: «ex-» + «pressed», «инфор-» + «мации».
+    Дефис в середине слова мешает и поиску, и эмбеддингу, поэтому склеиваем.
+
+    Исключение — настоящие составные слова: если обе половины есть в словаре
+    («социально» + «экономический»), дефис оставляем. Для латиницы словаря нет,
+    поэтому там склеиваем всегда: в этих PDF дефис на конце строки — почти всегда перенос.
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    for raw in lines:
+        line = raw.rstrip()
+        if out and line.strip():
+            prev = out[-1]
+            m = re.search(r"([^\W\d_]{2,})[-‐‑]$", prev.strip())
+            nxt = re.match(r"^[^\w]*([^\W\d_]{1,})", line.strip())
+            if m and nxt:
+                head, tail = m.group(1), nxt.group(1)
+                cyrillic = bool(re.search(r"[А-Яа-яЁё]", head))
+                # составное слово — только если первая половина похожа на основу
+                # («социально», «учебно»), а не на обычное слово («суще»)
+                compound = (cyrillic and len(head) >= 5 and head[-1] in "оеи"
+                            and _morph_known(head) and _morph_known(tail))
+                if not compound:
+                    out[-1] = prev.strip()[:-1] + line.lstrip()
+                    continue
+        out.append(raw)
+    return "\n".join(out)
+
+
+_URL_LINE_END = re.compile(r"((?:https?://|www\.)[^\s]*?[/=?_&%#:~-]|https?:?)\s*$", re.I)
+_URL_CHARS = re.compile(r"^[A-Za-z0-9/_?#=&.\-~%+:;,@!'()\[\]]+$")
+
+
+def _join_url_lines(text: str) -> str:
+    """Склеить адреса, разорванные переводом строки.
+
+    В PDF ссылка в сноске переносится по ширине колонки: «https://unctad.org/system/files/»
+    и на следующей строке «documents/…». Без склейки в метаданные попадал обрывок адреса
+    («https://unctad.org/system/files/»), а не ссылка. Склеиваем только тогда, когда
+    следующая строка целиком похожа на продолжение адреса (нет пробелов и кириллицы).
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    for raw in lines:
+        line = raw.rstrip()
+        if out and line.strip():
+            prev = out[-1].rstrip()
+            if _URL_LINE_END.search(prev) and _URL_CHARS.match(line.strip()) \
+                    and len(line.strip()) <= 120:
+                out[-1] = prev + line.strip()
+                continue
+        out.append(raw)
+    return "\n".join(out)
+
+
+def _norm_line(line: str) -> str:
+    s = re.sub(r"\s+", " ", line or "").strip().lower()
+    return re.sub(r"^\d{1,3}\s+", "", s)       # номер страницы перед текстом
+
+
+_REPEAT_SHARE = 0.3          # с какой доли страниц строка считается колонтитулом
+_PAGE_NUM_RE = re.compile(r"^(?:стр\.?|page)?\s*[-–—]?\s*\d{1,4}\s*(?:из\s*\d{1,4}|of\s*\d{1,4})?\s*[-–—]?$",
+                          re.I)
+# служебные хвосты колонтитулов: «15 Ver 031031», «Разделы документа: …», «Стр. 7 из 44»
+_FOOTER_RE = re.compile(r"(?:\b\d{1,3}\s*Ver\.?\s*\d{2,6}\b|^\s*разделы документа\s*:)", re.I)
+
+
+def _strip_running_lines(pages: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Убрать колонтитулы и номера страниц из текста страниц.
+
+    В PDF название документа, название вестника и номер страницы печатаются на каждой
+    странице. При постраничной нарезке они попадали в каждый фрагмент — и фрагмент из
+    одного колонтитула становился отдельным чанком. Строка, которая повторяется на
+    `_REPEAT_SHARE` страниц и больше, считается колонтитулом; чистые номера страниц
+    убираются всегда. Страница, от которой остался только колонтитул, пропускается.
+    """
+    if len(pages) < 3:
+        return pages
+    counts: dict[str, int] = {}
+    for _pi, block in pages:
+        for line in {_norm_line(ln) for ln in block.split("\n") if ln.strip()}:
+            counts[line] = counts.get(line, 0) + 1
+    limit = max(3, int(len(pages) * _REPEAT_SHARE))
+    repeated = {k for k, n in counts.items() if n >= limit and 3 <= len(k) <= 200}
+    out: list[tuple[int, str]] = []
+    for pi, block in pages:
+        keep = [ln for ln in block.split("\n")
+                if ln.strip() and not _PAGE_NUM_RE.match(ln.strip())
+                and not re.fullmatch(r"\d{1,2}", ln.strip())   # маркер сноски «2»
+                and not _FOOTER_RE.search(ln)
+                and _norm_line(ln) not in repeated]
+        # страницу выбрасываем только если после снятия колонтитулов не осталось
+        # ничего осмысленного: короткий слайд-разделитель — тоже контент, и без него
+        # документ выглядел «загруженным частями»
+        if len(" ".join(keep)) >= 12:
+            out.append((pi, "\n".join(keep)))
+    return out
+
+
 def chunk_rows(item: dict, path: Path) -> tuple[list[dict], str]:
     """Файл → строки выгрузки (формат `add_source._load_generic`)."""
     from .struct_chunk import chunk_document
@@ -478,37 +1196,157 @@ def chunk_rows(item: dict, path: Path) -> tuple[list[dict], str]:
         return [], "текста меньше 40 символов — пропущен"
     slug = item["slug"]
     doc_id = doc_id_for(slug, path)
-    title = path.stem[:180]
     date = file_date(path)
-    chunks = chunk_document(text, target_chars=int(item.get("chunk_chars") or 1200),
-                            hard_max=int(item.get("max_chars") or 1800))
+    target = int(item.get("chunk_chars") or 1200)
+    hard = int(item.get("max_chars") or 1800)
+    # PDF режем ПО СТРАНИЦАМ: номер страницы уходит в метаданные фрагмента, и в выдаче
+    # видно «стр. 12», а не «документ целиком». Раньше страницы склеивались в один текст,
+    # и page всегда был пустым.
+    pages: list[tuple[int, str]] = []
+    if ext == "pdf":
+        pages = _pdf_pages_columns(path)
+        if not pages:                           # запасной путь: старый построчный разбор
+            try:
+                from .doc_pipeline import pages_from_pdf
+                for pi, page in enumerate(pages_from_pdf(str(path)), 1):
+                    block = "\n".join(str(ln.get("text") or "") if isinstance(ln, dict) else str(ln)
+                                      for ln in (page.get("lines") or []))
+                    if block.strip():
+                        pages.append((pi, textutil.normalize(block)))
+            except Exception:                   # noqa: BLE001 — режем как обычный текст
+                pages = []
+        pages = [(pi, _glue_list_markers(_join_url_lines(_fix_wrap_hyphens(block))))
+                 for pi, block in _strip_running_lines(pages)]
+    # ссылки страницы целиком: адрес может обрываться на границе фрагмента, но на
+    # странице он присутствует полностью — иначе в метаданные попадал обрывок
+    page_links: dict[int, list[dict]] = {}
+    manual = (_own_page_links().get(path.name) or {}) if ext == "pdf" else {}
+    for pi, block in pages:
+        page_links[pi] = _urls_in_text(block)
+    for pi_key, urls in manual.items():
+        try:
+            pi = int(pi_key)
+        except (TypeError, ValueError):
+            continue
+        for url in urls or []:
+            page_links.setdefault(pi, []).append({"url": str(url), "text": ""})
+    chunks: list[dict] = []
+    chunk_pages: list[list[int]] = []
+    if pages:
+        # Сквозная нарезка по всему документу. Постраничная рвала предложения и мысли
+        # на границе страницы («…excluded from decision-» | «-making and socio-…»), и
+        # такие обрывки хуже ищутся векторами. Страницы склеиваются в один текст, а
+        # номер страницы восстанавливается по позиции фрагмента в этом тексте.
+        offsets: list[tuple[int, int]] = []
+        parts: list[str] = []
+        pos = 0
+        for pi, block in pages:
+            offsets.append((pos, pi))
+            parts.append(block)
+            pos += len(block) + 1
+        # маркер пункта мог остаться в конце страницы — склеиваем после объединения
+        full = _glue_list_markers("\n".join(parts))
+        ptr = 0
+        for ch in chunk_document(full, target_chars=target, hard_max=hard):
+            body = ch.get("text") if isinstance(ch, dict) else str(ch)
+            # «Разделы документа: …» — служебный оглавочный чанк нарезчика
+            if str(body or "").startswith("Разделы документа:"):
+                continue
+            probe = (body or "").strip()[:80]
+            found = full.find(probe, ptr) if probe else -1
+            if found < 0:
+                found = ptr
+            begin = found
+            end = found + max(1, len(body or ""))
+            ptr = end
+            covered = []
+            for idx, (off, pno) in enumerate(offsets):
+                next_off = offsets[idx + 1][0] if idx + 1 < len(offsets) else len(full)
+                if off < end and next_off > begin:
+                    covered.append(pno)
+            page_no = covered[0] if covered else None
+            if isinstance(ch, dict):
+                ch["page"] = page_no
+            chunks.append(ch)
+            chunk_pages.append(covered)
+    else:
+        chunks = chunk_document(text, target_chars=target, hard_max=hard)
+        chunk_pages = [[] for _ in chunks]
+    _balance_sentences(chunks)
+    _move_dangling_markers(chunks)
+    chunks = _split_long_chunks(chunks, max_tokens=360, overlap=80)
+    _overlap_chunks(chunks, overlap=80)
+    title = _doc_title(path, pages)
+    reg = _docs_registry().get(path.name) or {}
+    if reg.get("title"):
+        title = str(reg["title"])[:180]
+    author = str(reg.get("authors") or "")[:200]
+    src_name = item.get("name") or slug
     seen: set[str] = set()
     doc_links = collect_links(path)
     rows: list[dict] = []
     for i, ch in enumerate(chunks, 1):
         body = ch.get("text") if isinstance(ch, dict) else str(ch)
         body = textutil.normalize(body or "")
-        if len(body) < 20:
+        # 20 знаков — порог «не пустое». Для PDF порог ниже (12): так сохраняются
+        # короткие слайды-разделители и пункты повестки — на презентациях выпадали
+        # целые страницы. Дополнительно требуем хотя бы два «настоящих» слова,
+        # иначе одиночная подпись или остаток колонтитула не станет фрагментом.
+        if len(body) < (12 if ext == "pdf" else 20):
+            continue
+        if ext == "pdf" and len([w for w in re.findall(r"[^\W\d_]{4,}", body)]) < 2:
             continue
         digest = _sha1_text(body.lower())
         if digest in seen:              # колонтитулы и повторные шапки — один раз
             continue
         seen.add(digest)
+        section = _cell(ch.get("section")) if isinstance(ch, dict) else ""
+        page_no = ch.get("page") if isinstance(ch, dict) else None
+        # Шапка фрагмента: он должен сам говорить, откуда он. Без неё в выдаче видно
+        # только «фрагм. 2» и название файла — по такому фрагменту невозможно понять,
+        # какой это источник, какой раздел и какая страница.
+        head = " · ".join(x for x in (
+            f"«{title}»", src_name,
+            f"стр. {page_no}" if page_no else "",
+            f"раздел: {section}" if section else "",
+        ) if x)
         row = {
             "source": slug,
             "doc_id": doc_id,
             "doc_title": title,
             "file": path.name,
-            "page": ch.get("page") if isinstance(ch, dict) else None,
+            "page": page_no,
+            "section": section or None,
             "chunk_no": i,
             "date_from": date,
-            "text": body,
+            "author": author or None,
+            "text": textutil.normalize(f"{head}\n{body}"),
             "project": item.get("project") or config.DEFAULT_PROJECT or None,
-            "origin": f"источник «{item.get('name') or slug}»",
+            "origin": f"источник «{src_name}»",
         }
         picked = links_for_text(doc_links, body)
+        if reg.get("url"):
+            # ссылка из книги-реестра важнее случайных гиперссылок внутри PDF
+            picked = [{"url": str(reg["url"]), "text": title[:200]}] + [
+                p for p in picked if p.get("url") != str(reg["url"])]
+            row["url"] = str(reg["url"])
+        # адреса, напечатанные в тексте, — тоже ссылки фрагмента.
+        # Берём и адреса всей страницы: на границе фрагмента ссылка обрывается
+        # («…Principles. https»), и из самого фрагмента её не восстановить.
+        body = _trim_partial_url(body)
+        seen_urls = {str(p.get("url")) for p in picked}
+        covered = chunk_pages[i - 1] if i - 1 < len(chunk_pages) else [page_no]
+        page_level = [lk for pg in covered for lk in (page_links.get(pg) or [])]
+        for link in _urls_in_text(body) + page_level:
+            if link["url"] in seen_urls:
+                continue
+            # подпись = сам адрес: подпись «название документа» у всех ссылок одинаковая
+            # и в карточке не различить, куда какая ведёт
+            link["text"] = link["url"][:200]
+            picked.append(link)
+            seen_urls.add(link["url"])
         if picked:
-            row["links"] = picked
+            row["links"] = picked[:MAX_LINKS_PER_CHUNK]
         rows.append(row)
     return rows, ""
 
@@ -539,10 +1377,14 @@ def table_chunk_rows(item: dict, path: Path) -> tuple[list[dict], str]:
         sheet = rec.get("sheet") or ""
         doc_id = f"{base_id}#{sheet}" if sheet else base_id
         counters[doc_id] = counters.get(doc_id, 0) + 1
+        key = _row_name(rec)
+        doc_title = f"{title} · {sheet}" if sheet else title
+        if key:
+            doc_title = f"{doc_title} · {key}"
         row = {
             "source": slug,
             "doc_id": doc_id,
-            "doc_title": (f"{title} · {sheet}" if sheet else title)[:180],
+            "doc_title": doc_title[:180],
             "file": path.name,
             "sheet": sheet or None,
             "page": None,
@@ -554,8 +1396,22 @@ def table_chunk_rows(item: dict, path: Path) -> tuple[list[dict], str]:
             "origin": f"источник «{item.get('name') or slug}» (построчно)",
         }
         picked = links_for_text(doc_links, text)
+        # адреса, напечатанные в ячейках, тоже делаем ссылками фрагмента
+        seen_urls = {str(p.get("url")) for p in picked}
+        for link in _urls_in_text(text):
+            if link["url"] in seen_urls:
+                continue
+            link["text"] = key[:200] or link["url"][:200]
+            picked.append(link)
+            seen_urls.add(link["url"])
         if picked:
+            # подпись «Гиперссылка: https://…» в карточке бесполезна — ставим имя записи
+            for p in picked:
+                cap = (p.get("text") or "").strip().lower()
+                if not cap or cap.startswith(("http://", "https://")):
+                    p["text"] = key[:200]
             row["links"] = picked
+            row["url"] = picked[0]["url"]
         rows.append(row)
         # ключ для meta_json.sheet (см. add_source._load_generic) уже в поле "sheet"
     note = f"строк: {len(rows)}" + (f" (лимит {MAX_TABLE_ROWS} на лист)" if len(records) >= MAX_TABLE_ROWS else "")

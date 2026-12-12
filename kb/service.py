@@ -1118,20 +1118,58 @@ def _chat_label(row) -> str:
     return " · ".join([b for b in bits if b])
 
 
+def _text_head(text: str, limit: int = 60) -> str:
+    """Первая содержательная строка фрагмента — для подписи в дереве.
+
+    Первая строка фрагмента — техническая шапка (««Документ» · источник · стр. N»),
+    её пропускаем. Дальше берём первую строку, которая что-то говорит: номера, тире
+    и оглавленческие точки подписью не считаются.
+    """
+    lines = [ln.strip() for ln in (text or "").split("\n") if ln.strip()]
+    if lines and lines[0].startswith("«") and "·" in lines[0]:
+        lines = lines[1:]
+    for ln in lines:
+        s = re.sub(r"\s+", " ", ln)
+        if len(s) < 8:
+            continue
+        if set(s) <= set(".·—-…_ "):       # строка из точек оглавления
+            continue
+        if len(s) <= limit:
+            return s.rstrip(" .,:;—")
+        cut = s[:limit]
+        space = cut.rfind(" ")
+        if space > limit // 2:
+            cut = cut[:space]
+        core = cut.rstrip(" .,:;—…")
+        if len(core) < 6:                  # остались только точки оглавления
+            continue
+        return core + "…"
+    return ""
+
+
 def _chunk_label(source: str, row) -> str:
     """Человеческая подпись фрагмента в дереве.
 
     chunk_no у источников разный по смыслу: у ЧТЗ/моделирования это номер с нуля,
     у ПМИ — номер строки листа, у чата — id сообщения (номер части лежит отдельно).
     Прибавлять «+1» ко всем подряд нельзя: у ПМИ получался сдвиг, у чата — «фрагм. 387018».
+
+    Для документов подпись — страница + раздел, а если раздел не определился, то
+    начало текста: список «фрагм. 2, фрагм. 3…» не даёт понять, где что.
     """
     section = (row["section"] or "").strip()
-    if section:
-        return section
+    page = row.get("page") if isinstance(row, dict) else None
     if source == "chat":
-        return _chat_label(row)
-    n = row["chunk_no"] or 0
-    return f"строка {n} листа" if source == "pmi" else f"фрагм. {n + 1}"
+        base = _chat_label(row)
+    elif source == "pmi":
+        base = f"строка {row['chunk_no'] or 0} листа"
+    else:
+        base = section or _text_head(row.get("text") if isinstance(row, dict) else "")
+        if not base:
+            base = f"фрагм. {(row['chunk_no'] or 0) + 1}"
+    if page:
+        return f"стр. {page} · {base}"[:110]
+    return base[:110]
 
 
 def _sheet_caption(title: str, sheet: str) -> tuple[str, str]:

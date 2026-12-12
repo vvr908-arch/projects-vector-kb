@@ -1,7 +1,7 @@
 // Правая панель: дерево «корпус → документ → фрагмент», карточка фрагмента,
 // вкладка источников, сворачивание и ресайз панели.
 import {
-  $, el, api, qs, state, sourceLabel, sourceShort, ruDate, nfmt, pct, toast, skeleton, escapeHtml,
+  $, el, api, qs, state, sourceLabel, sourceShort, sourceSort, ruDate, nfmt, pct, toast, skeleton, escapeHtml,
   highlightHtml
 } from './util.js';
 
@@ -722,7 +722,8 @@ function renderTree() {
   }
   // корни дерева — только самостоятельные источники: страницы-реестры Confluence
   // приходят с `parent` и показываются ВНУТРИ своего пространства, а не отдельными узлами
-  const roots = state.sources.filter((s) => !s.parent);
+  // алфавитный порядок корней: по объёму искать нужный источник глазами неудобно
+  const roots = state.sources.filter((s) => !s.parent).slice().sort(sourceSort);
   const list = treeQ
     ? roots.filter((s) => (sourceLabel(s.source) + ' ' + s.source + ' ' +
                            (s.label || '')).toLowerCase().includes(treeQ.toLowerCase()))

@@ -2,7 +2,7 @@
 // Реестр источников живёт на сервере (kb/data/source_registry.json); здесь —
 // представление, загрузка файлов и живой прогресс задания.
 
-import { $, api, state, el, escapeHtml, nfmt, toast, ruDate, registerSourceLabels, sourceLabel } from './util.js';
+import { $, api, state, el, escapeHtml, nfmt, toast, ruDate, registerSourceLabels, sourceLabel, sourceSort } from './util.js';
 import { watchJob, stopWatch, jobView, phaseLabel, refreshJobs } from './jobs.js';
 
 let registry = [];             // элементы /api/sources/registry
@@ -76,7 +76,7 @@ function renderPanel() {
     : 'Своих источников пока нет. Создайте первый: название, способ нарезки, затем загрузите файлы.';
   box.appendChild(hint);
 
-  own.forEach((s) => box.appendChild(sourceCard(s)));
+  own.slice().sort(sourceSort).forEach((s) => box.appendChild(sourceCard(s)));
   if (system.length) {
     const cap = el('div', 'mini libcap');
     cap.textContent = 'Системные корпуса — наполняются ночным прогоном, в реестре не меняются';

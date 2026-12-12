@@ -1,5 +1,5 @@
 // Каркас страницы: тема, проект, источники, состояние индекса.
-import { $, api, qs, state, sourceLabel, nfmt, toast, ruDate, escapeHtml, el } from './util.js';
+import { $, api, qs, state, sourceLabel, sourceLeaf, sourceSort, nfmt, toast, ruDate, escapeHtml, el } from './util.js';
 import { initChat, applyMode } from './chat.js';
 import { initTree, renderTreePanel, activateTab } from './tree.js';
 import { initSources, openSourceDialog, loadRegistry, refreshSources } from './sources.js';
@@ -26,12 +26,18 @@ function chipsRender() {
   box.querySelectorAll('.chip[data-src]').forEach((n) => n.remove());
   // под-источники (страницы-реестры Confluence) отдельными чипами не показываем:
   // они живут внутри своего пространства, и фильтр по пространству их уже включает
-  state.sources.filter((s) => !s.parent).forEach((s) => {
+  const items = state.sources.filter((s) => !s.parent).slice()
+    .sort((a, b) => sourceSort({ source: a.source, label: a.label },
+                               { source: b.source, label: b.label }));
+  items.forEach((s) => {
+    const full = s.label || sourceLabel(s.source);
     const chip = document.createElement('span');
     chip.className = 'chip' + (state.selected.has(s.source) ? ' on' : '');
     chip.dataset.src = s.source;
-    chip.innerHTML = `${escapeHtml(s.label || sourceLabel(s.source))} <span class="n">${nfmt(s.chunks)}</span>`;
-    chip.title = `${s.source} · ${nfmt(s.docs)} документов`;
+    // в плашке — только нижний уровень имени: полное «01 Методические рекомендации ·
+    // 01.3 Российские фонды» не влезает в строку фильтров
+    chip.innerHTML = `${escapeHtml(sourceLeaf({ source: s.source, label: full }))} <span class="n">${nfmt(s.chunks)}</span>`;
+    chip.title = `${full} · ${nfmt(s.docs)} документов`;
     box.appendChild(chip);
   });
   syncScope();
