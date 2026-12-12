@@ -163,14 +163,29 @@ _STOP_WORDS = {
 }
 
 
+_TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+(?:[.\-][0-9A-Za-zА-Яа-яЁё]+)*")
+
+
 def _snippet_words(query: str | None) -> list[str]:
     """Значимые слова запроса — по ним сниппет центрируется вокруг совпадения.
 
     Служебные слова не берём: иначе окно сдвигалось бы к первому «как» в тексте,
-    а не к искомому термину.
+    а не к искомому термину. Токен — буквы/цифры с точкой и дефисом внутри, поэтому
+    код «КАЗ.07» остаётся одним словом. Длинные слова усекаем до основы: русская
+    морфология иначе не даёт совпадения («спецификация» ≠ «спецификации»).
     """
-    words = [w for w in re.split(r"[^0-9A-Za-zА-Яа-яЁё_]+", query or "") if len(w) >= 3]
-    return list(dict.fromkeys(w.lower() for w in words if w.lower() not in _STOP_WORDS))
+    stems = []
+    for w in _TOKEN_RE.findall(query or ""):
+        w = w.lower()
+        if len(w) < 3 or w in _STOP_WORDS:
+            continue
+        if any(ch.isdigit() for ch in w) or "." in w:
+            stems.append(w)          # код вида КАЗ.07 / ПРД173 — ищем как есть
+        elif len(w) <= 4:
+            stems.append(w)
+        else:
+            stems.append(w[:-1] if len(w) <= 6 else w[:-2])
+    return list(dict.fromkeys(stems))
 
 
 def _iso_date(meta: dict) -> str:

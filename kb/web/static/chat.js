@@ -365,9 +365,9 @@ async function searchOnly(query, msg) {
   }
 }
 
-function askStream(query, msg) {
+function askStream(query, msg, stageText) {
   if (eventSource) { eventSource.close(); eventSource = null; }
-  const pending = stageLine(msg, 'ищу по базе…');
+  const pending = stageLine(msg, stageText || 'ищу по базе…');
   const url = '/api/ask/stream?' + qs(currentParams(query, state.k));
   const es = new EventSource(url);
   eventSource = es;
@@ -389,12 +389,17 @@ function askStream(query, msg) {
     setWho(msg, `${d.hits.length} фрагм. · ${(d.ms / 1000).toFixed(2)} с · синтез`);
     d.from = state.from;
     d.to = state.to;
-    hitsBox = fragsBlock(d);
-    msg.appendChild(hitsBox);
+    // при переключении «Фрагменты → Синтез» выдача уже на экране: второй такой же
+    // список под ней не нужен — берём существующий блок и только обновляем данные
+    const existing = msg.querySelector('.view-frags');
+    hitsBox = existing || fragsBlock(d);
+    if (!existing) {
+      msg.appendChild(hitsBox);
+      focusFirstHit(hitsBox);
+    }
     if (!state.last) state.last = {};
     state.last.hits = d.hits;
     state.last.query = query;
-    focusFirstHit(hitsBox);
   });
 
   es.addEventListener('answer', (ev) => {
@@ -612,9 +617,10 @@ export function applyMode(mode, { rerun = true } = {}) {
 
   if (!rerun || !lastMessage || !lastQuery) return;
   if (mode === 'ask' && !lastMessage.querySelector('.view-answer')) {
-    // фрагменты уже есть — синтез идёт поверх них (поиск возьмётся из кэша сервера)
-    lastMessage.appendChild(stageLine(lastMessage, 'синтезирую по найденным фрагментам…'));
-    askStream(lastQuery, lastMessage);
+    // фрагменты уже есть — синтез идёт поверх них (поиск возьмётся из кэша сервера).
+    // Плашку создаёт сам askStream: раньше она добавлялась здесь отдельно, а снимал её
+    // только обработчик 'hits' внутри потока — своя плашка оставалась крутиться навсегда.
+    askStream(lastQuery, lastMessage, 'синтезирую по найденным фрагментам…');
   }
 }
 
