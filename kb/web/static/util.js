@@ -16,6 +16,9 @@ export const state = {
   author: '',               // участник / отправитель
   authorRole: '',           // '' | 'author' (свои реплики) | 'member' (участие)
   onlyAtt: false,           // только фрагменты с вложениями
+  lang: '',                 // язык синтеза: код из /api/settings/synth ('' — ещё не загружен)
+  translateQuotes: false,   // переводить цитаты источников на язык синтеза
+  synthLangs: [],           // варианты для селекта: [{code, label}]
   chat: '',                 // doc_id выбранного чата Telegram ('' — все)
   section: '',              // путь раздела Confluence ('' — все разделы)
   under: new Set(),         // единый фильтр подчинённых: 'chat:<id>' | 'section:<путь>' | 'doc:<page_id>' | 'file:<doc_id>'

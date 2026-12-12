@@ -52,6 +52,12 @@
             <option value="10">10 фрагментов</option>
             <option value="20">20 фрагментов</option>
           </select>
+          <!-- Язык синтеза и перевод цитат: действуют в режиме «Синтез».
+               Значение сохраняется в project.yaml — панель только показывает и меняет. -->
+          <select class="sel" id="langSel"
+                  title="Язык синтеза: на нём модель пишет ответ (режим «Синтез»). Выбор сохраняется в project.yaml и действует в CLI и боте"></select>
+          <button class="btn tiny ghost toggle" id="tqToggle" role="switch" aria-checked="false"
+                  title="Перевод цитат: дословные цитаты источников даются с переводом на язык синтеза (режим «Синтез»). Выбор сохраняется в project.yaml">цитаты: перевод</button>
           <span class="dates" id="dates" title="Отбор по дате фрагмента. У 615 фрагментов даты нет — они в период не попадут">
             <span class="mini">с</span>
             <input type="date" class="dinput" id="dFrom" aria-label="дата с">

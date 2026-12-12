@@ -49,6 +49,15 @@ DEFAULTS: dict = {
         "chat_model": "deepseek-v4-flash-thinking",
         "answer_model": "deepseek-v4-flash",
         "cheap_model": "gemma-4-26b-a4b-it",
+        # язык синтеза и перевод цитат: настройка проекта, а не кода. Коды языков
+        # и их названия — из `languages`; значение `auto` — язык вопроса.
+        "answer_language": "ru",
+        "translate_citations": False,
+        "languages": {
+            "ru": "русский",
+            "en": "английский",
+            "auto": "как в вопросе",
+        },
     },
     "search": {"rrf_k": 60, "top_k": 8, "cos_threshold": 0.45, "cos_threshold_code": 0.35},
     "sources": {},
@@ -146,6 +155,101 @@ def get(dotted: str, default: Any = None) -> Any:
             return default
         node = node[part]
     return node if node is not None else default
+
+
+def set_value(dotted: str, value: Any) -> dict:
+    """Записать `секция.ключ` в профиль, сохранив комментарии и формат файла.
+
+    `yaml.safe_dump` убил бы комментарии — а профиль документирован построчно,
+    поэтому правим только нужную строку. Комментарий в конце строки остаётся
+    на месте, отступ и порядок ключей не меняются. Новый ключ дописывается
+    последним в своей секции, новая секция — в конец файла.
+
+    Нужен живой панели: язык синтеза и перевод цитат меняются из интерфейса,
+    и значение должно лечь в `project.yaml`, а не в память процесса.
+    """
+    path = config_path()
+    if path is None:
+        raise RuntimeError("профиль проекта не найден: нет project.yaml")
+    if path.suffix.lower() == ".json":
+        data = _read_yaml_or_json(path)
+        node = data
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+            if not isinstance(node, dict):
+                raise RuntimeError(f"{path.name}: «{part}» — не словарь")
+        node[parts[-1]] = value
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8")
+        _load_cached.cache_clear()
+        return load()
+
+    parts = dotted.split(".")
+    if len(parts) != 2:
+        raise ValueError("ожидается путь вида «секция.ключ»")
+    section, key = parts
+
+    raw = path.read_bytes()
+    crlf = b"\r\n" in raw
+    lines = raw.decode("utf-8").splitlines()
+
+    def scalar(val: Any) -> str:
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, (int, float)):
+            return str(val)
+        text = str(val)
+        plain = re.fullmatch(r"[A-Za-z0-9_./:-]+", text) is not None
+        if plain and text.lower() not in ("true", "false", "null", "yes", "no", "on", "off", "~"):
+            return text
+        return json.dumps(text, ensure_ascii=False)
+
+    head = re.compile(rf"^{re.escape(section)}\s*:\s*(#.*)?$")
+    item = re.compile(rf"^(\s+){re.escape(key)}\s*:\s*(.*)$")
+    sec_start = next((i for i, line in enumerate(lines) if head.match(line)), None)
+    if sec_start is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ["", f"{section}:", f"  {key}: {scalar(value)}"]
+    else:
+        # границы секции: до первой строки без отступа, которая не пустая и не комментарий
+        sec_end = len(lines)
+        for i in range(sec_start + 1, len(lines)):
+            line = lines[i]
+            if line.strip() and not line[:1].isspace() and not line.lstrip().startswith("#"):
+                sec_end = i
+                break
+        target = None
+        for i in range(sec_start + 1, sec_end):
+            if item.match(lines[i]):
+                target = i
+                break
+        if target is not None:
+            m = item.match(lines[target])
+            tail = re.match(r"^(\S*)(\s+#.*)?$", m.group(2) or "")
+            comment = (tail.group(2) or "") if tail else ""
+            lines[target] = f"{m.group(1)}{key}: {scalar(value)}{comment}"
+        else:
+            # вставка в конец секции: после последней непустой строки с отступом
+            last = sec_start
+            for i in range(sec_start + 1, sec_end):
+                if lines[i].strip() and lines[i][:1].isspace():
+                    last = i
+            indent = "  "
+            for i in range(sec_start + 1, sec_end):
+                m = re.match(r"^(\s+)\S", lines[i])
+                if m:
+                    indent = m.group(1)
+                    break
+            lines.insert(last + 1, f"{indent}{key}: {scalar(value)}")
+
+    body = "\r\n".join(lines) + ("\r\n" if crlf else "\n")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(body, encoding="utf-8", newline="")
+    os.replace(tmp, path)
+    _load_cached.cache_clear()
+    return load()
 
 
 def source(name: str) -> dict:

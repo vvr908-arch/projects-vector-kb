@@ -22,6 +22,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +62,7 @@ def _ensure_streams() -> None:
 # --------------------------------------------------------------------------- SSE
 
 def _sse_start(h: BaseHTTPRequestHandler) -> None:
+    h._streaming = True          # заголовки ушли: второй ответ в этот сокет писать нельзя
     h.send_response(200)
     h.send_header("Content-Type", "text/event-stream; charset=utf-8")
     h.send_header("Cache-Control", "no-store")
@@ -68,10 +70,13 @@ def _sse_start(h: BaseHTTPRequestHandler) -> None:
     h.end_headers()
 
 
-def _sse_send(h: BaseHTTPRequestHandler, event: str, data) -> bool:
-    """Один SSE-кадр. False — клиент ушёл, писать больше некуда."""
-    payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
-    raw = payload.encode("utf-8")
+def _sse_write(h: BaseHTTPRequestHandler, raw: bytes) -> bool:
+    """Записать кусок тела в chunked-поток. False — клиент ушёл, писать некуда.
+
+    Кадр обязан идти в chunked-обёртке: ответ объявлен `Transfer-Encoding: chunked`,
+    и голая строка (например, комментарий-keepalive) превращается в «битую длину
+    чанка» — клиент рвёт соединение, и в панели это «поток прервался».
+    """
     try:
         h.wfile.write(f"{len(raw):X}\r\n".encode())
         h.wfile.write(raw)
@@ -82,12 +87,28 @@ def _sse_send(h: BaseHTTPRequestHandler, event: str, data) -> bool:
         return False
 
 
+def _sse_send(h: BaseHTTPRequestHandler, event: str, data) -> bool:
+    """Один SSE-кадр. False — клиент ушёл, писать больше некуда."""
+    payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+    return _sse_write(h, payload.encode("utf-8"))
+
+
 def _sse_end(h: BaseHTTPRequestHandler) -> None:
     try:
         h.wfile.write(b"0\r\n\r\n")
         h.wfile.flush()
     except OSError:
         pass
+
+
+def _sse_comment(h: BaseHTTPRequestHandler, text: str = "") -> bool:
+    """SSE-комментарий (`: текст`): браузер его игнорирует, а соединение остаётся живым.
+
+    Нужен на время синтеза: между кадром `stage(synth)` и `answer` бывает минута
+    тишины, и любая прослойка (антивирус, прокси, таймаут сокета) успевает закрыть
+    поток — в панели это выглядит как «поток прервался» при живом сервере.
+    """
+    return _sse_write(h, f": {text}\n\n".encode("utf-8"))
 
 
 # --------------------------------------------------------------------------- прогрев
@@ -192,6 +213,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- маршрутизация
     @staticmethod
+    def _flag(values) -> bool | None:
+        """Трёхзначный флаг из query: пусто — не задан (действует профиль), иначе да/нет."""
+        raw = (values or [""])[0]
+        if raw == "":
+            return None
+        return str(raw).strip().lower() in ("1", "true", "on", "yes")
+
+    @staticmethod
     def _search_args(qs) -> dict:
         """Общие параметры поиска: источники, код, период, участник, вложения, чат."""
         att_raw = (qs.get("att") or [""])[0]
@@ -289,6 +318,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._ok(service.fr(urllib.parse.unquote(path[len("/api/fr/"):])))
             elif path == "/api/search":
                 self._ok(service.find((qs.get("q") or [""])[0], **self._search_args(qs)))
+            elif path == "/api/settings/synth":
+                # язык синтеза и перевод цитат: текущие значения + варианты для селекта
+                self._ok(config.synth_settings())
             elif path == "/api/warm":
                 if not WARMED.is_set():
                     prewarm()
@@ -297,7 +329,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._ask_stream(qs)
                 return
             elif path == "/api/ask":
-                self._ok(service.ask((qs.get("q") or [""])[0], **self._search_args(qs)))
+                self._ok(service.ask((qs.get("q") or [""])[0], **self._search_args(qs),
+                                     lang=(qs.get("lang") or [None])[0],
+                                     translate_quotes=self._flag(qs.get("tq"))))
             elif path == "/" or path == "/index.html":
                 self._static("index.html")
             elif path.startswith("/api/"):
@@ -309,7 +343,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         except Exception as exc:                   # noqa: BLE001 — в браузер уходит текст, не трейс
             self.log_message("ERROR %s: %s", path, exc)
-            self._err(f"{type(exc).__name__}: {exc}", 500)
+            if getattr(self, "_streaming", False):
+                # поток уже открыт: JSON-ответ сюда дописался бы вторым HTTP-ответом
+                # в тот же сокет, и браузер вместо ошибки увидел бы «поток прервался»
+                print(traceback.format_exc(), file=sys.stderr, flush=True)
+                _sse_send(self, "error", {"message": f"{type(exc).__name__}: {exc}"})
+                _sse_end(self)
+            else:
+                self._err(f"{type(exc).__name__}: {exc}", 500)
         finally:
             del started
 
@@ -340,7 +381,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self._library_post(parsed.path, body):
                 return
-            if parsed.path == "/api/ask":
+            if parsed.path == "/api/settings/synth":
+                # сохранение в project.yaml: настройка должна действовать и вне панели
+                lang = body.get("language")
+                tq = body.get("translate_citations")
+                self._ok(config.save_synth_settings(
+                    language=lang if lang is not None else None,
+                    translate_citations=None if tq is None else bool(tq)))
+            elif parsed.path == "/api/ask":
                 self._ok(service.ask(
                     str(body.get("q") or ""),
                     k=int(body.get("k") or 6),
@@ -352,7 +400,10 @@ class Handler(BaseHTTPRequestHandler):
                     project=body.get("project"),
                     author=body.get("author"),
                     has_att=True if body.get("att") else None,
-                    doc_id=body.get("chat")))
+                    doc_id=body.get("chat"),
+                    lang=body.get("lang") or None,
+                    translate_quotes=None if body.get("tq") is None
+                    else bool(body.get("tq"))))
             else:
                 self._err("неизвестный маршрут: " + parsed.path, 404)
         except Exception as exc:                   # noqa: BLE001
@@ -563,46 +614,81 @@ class Handler(BaseHTTPRequestHandler):
         _sse_end(self)
 
     # ----- синтез потоком
+    _FIND_KEYS = ("sources", "chtz", "fr", "date_from", "date_to", "project", "author",
+                  "has_att", "doc_id", "section", "under", "author_role")
+
     def _ask_stream(self, qs) -> None:
-        """SSE: stage(search) → hits → stage(synth) → answer → done."""
+        """SSE: stage(search) → hits → stage(synth) → answer → done.
+
+        Любая ошибка после `_sse_start` обязана уйти кадром `error` с текстом причины.
+        Обычный JSON-500 здесь недопустим: заголовки уже отправлены, и браузер видит
+        не ответ, а оборванный поток — в панели это «поток прервался» без причины.
+        """
         question = (qs.get("q") or [""])[0].strip()
         if not question:
             self._err("пустой вопрос", 400)
             return
-        k = int((qs.get("k") or ["6"])[0])
-        sources = qs.get("source") or None
-        chtz = (qs.get("chtz") or [None])[0]
-        fr = (qs.get("fr") or [None])[0]
-        date_from = (qs.get("from") or [None])[0]
-        date_to = (qs.get("to") or [None])[0]
-        project = (qs.get("project") or [None])[0]
-        author = (qs.get("author") or [None])[0]
-        att_raw = (qs.get("att") or [""])[0]
-        has_att = True if att_raw in ("1", "true", "on") else None
-        doc_id = (qs.get("chat") or [None])[0]
+        args = self._search_args(qs)
+        k = args["k"]
+        lang = (qs.get("lang") or [None])[0]
+        tq = self._flag(qs.get("tq"))
 
         _sse_start(self)
-        if not _sse_send(self, "stage", {"stage": "search"}):
-            return
         t0 = time.perf_counter()
-        raw = service.find_raw(question, k=k, sources=sources, chtz=chtz, fr=fr,
-                               date_from=date_from, date_to=date_to, project=project,
-                               author=author, has_att=has_att, doc_id=doc_id)
-        t_search = round((time.perf_counter() - t0) * 1000)
-        if not _sse_send(self, "hits", {"hits": service.hits_payload(raw, question), "ms": t_search,
-                                        "cached": False}):
-            return
-        if not _sse_send(self, "stage", {"stage": "synth", "found": len(raw)}):
-            return
         try:
-            result = service.synthesize(raw, question)
-        except Exception as exc:                   # noqa: BLE001
+            if not _sse_send(self, "stage", {"stage": "search"}):
+                return
+            raw = service.find_raw(question, k=k,
+                                   **{key: args.get(key) for key in self._FIND_KEYS})
+            t_search = round((time.perf_counter() - t0) * 1000)
+            hits = service.hits_payload(raw, question)
+            # выдача могла собраться без векторов (нет матрицы / провайдер недоступен):
+            # в ленте это должно быть видно, а не выглядеть как полный ответ
+            degraded = any(h.get("degraded") for h in raw)
+            if not _sse_send(self, "hits", {"hits": hits, "ms": t_search,
+                                            "cached": False, "degraded": degraded}):
+                return
+            if not _sse_send(self, "stage", {"stage": "synth", "found": len(raw)}):
+                return
+
+            # синтез — в отдельном потоке: пока модель думает, кадры-комментарии
+            # держат соединение открытым (на корпусе это десятки секунд)
+            box: dict = {}
+
+            def _work() -> None:
+                try:
+                    box["result"] = service.synthesize(raw, question, lang=lang,
+                                                       translate_quotes=tq)
+                except BaseException as exc:      # noqa: BLE001 — текст уйдёт в браузер
+                    box["error"] = exc
+                    box["trace"] = traceback.format_exc()
+
+            worker = threading.Thread(target=_work, name="kb-synth", daemon=True)
+            worker.start()
+            waited = 0
+            while worker.is_alive():
+                worker.join(3.0)
+                if worker.is_alive():
+                    waited += 3
+                    if not _sse_comment(self, f"синтез, {waited} с"):
+                        return                    # клиент ушёл — работу не ждём
+            if "error" in box:
+                exc = box["error"]
+                print(box.get("trace") or "", file=sys.stderr, flush=True)
+                _sse_send(self, "error", {"message": f"синтез не удался: "
+                                                      f"{type(exc).__name__}: {exc}"})
+                _sse_end(self)
+                return
+            result = box.get("result") or {}
+            result["total_ms"] = round((time.perf_counter() - t0) * 1000)
+            result["degraded"] = degraded
+            if _sse_send(self, "answer", result):
+                _sse_send(self, "done", {"ms": result["total_ms"]})
+        except (BrokenPipeError, ConnectionResetError):
+            return                                # браузер закрыл вкладку — это не ошибка
+        except Exception as exc:                  # noqa: BLE001
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
             _sse_send(self, "error", {"message": f"{type(exc).__name__}: {exc}"})
-            _sse_end(self)
-            return
-        result["total_ms"] = round((time.perf_counter() - t0) * 1000)
-        if _sse_send(self, "answer", result):
-            _sse_send(self, "done", {"ms": result["total_ms"]})
         _sse_end(self)
 
     # ----- статика

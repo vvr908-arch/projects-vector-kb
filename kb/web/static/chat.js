@@ -261,6 +261,13 @@ function answerBlock(data) {
   if (data.elapsed != null) bits.push(`<span><b>${Number(data.elapsed).toFixed(1)} с</b></span>`);
   if (data.ms != null) bits.push(`<span>всего <b>${(data.ms / 1000).toFixed(1)} с</b></span>`);
   if (data.cached) bits.push('<span>кэш</span>');
+  // настройки синтеза, с которыми получен этот ответ: после смены языка в панели
+  // старый ответ остаётся на прежнем языке, и это должно быть видно
+  if (data.lang) {
+    const l = (state.synthLangs || []).find((x) => x.code === data.lang);
+    bits.push(`<span>язык: <b>${escapeHtml(l ? l.label : data.lang)}</b></span>`);
+  }
+  if (data.translate_citations) bits.push('<span>цитаты с переводом</span>');
   if (bits.length) {
     metrics.innerHTML = bits.join('');
     box.appendChild(metrics);
@@ -325,6 +332,9 @@ function currentParams(query, k) {
     author: splitAuthorList(state.author),
     role: state.authorRole || '',
     att: state.onlyAtt ? 1 : '',
+    // язык синтеза и перевод цитат: 0 — явное «выключено», пусто — значение профиля
+    lang: state.lang || '',
+    tq: state.translateQuotes ? 1 : 0,
     chat: state.chat,
     section: state.section,
     // единый фильтр подчинённых (чаты, разделы, реестры) — несколько значений
@@ -349,7 +359,8 @@ async function searchOnly(query, msg) {
     data._params = params;      // лента: те же фильтры для «искать далее» и «шире»
     data.from = state.from;
     data.to = state.to;
-    setWho(msg, `${data.hits.length} фрагм. · ${(data.ms / 1000).toFixed(2)} с${data.cached ? ' · из кэша' : ''}`);
+    setWho(msg, `${data.hits.length} фрагм. · ${(data.ms / 1000).toFixed(2)} с${data.cached ? ' · из кэша' : ''}` +
+      (data.degraded ? ' · только лексика: нет векторов' : ''));
     msg.appendChild(fragsBlock(data));
     // режим «целиком» применяем ПОСЛЕ вставки в DOM: раньше вызов шёл из fragsBlock,
     // когда блока ещё не было в документе, и новые ответы приходили обрезанными
@@ -386,7 +397,8 @@ function askStream(query, msg, stageText) {
   es.addEventListener('hits', (ev) => {
     const d = JSON.parse(ev.data);
     if (pending.parentElement) pending.remove();
-    setWho(msg, `${d.hits.length} фрагм. · ${(d.ms / 1000).toFixed(2)} с · синтез`);
+    setWho(msg, `${d.hits.length} фрагм. · ${(d.ms / 1000).toFixed(2)} с · синтез` +
+      (d.degraded ? ' · только лексика: нет векторов' : ''));
     d.from = state.from;
     d.to = state.to;
     // при переключении «Фрагменты → Синтез» выдача уже на экране: второй такой же
@@ -414,8 +426,12 @@ function askStream(query, msg, stageText) {
   });
 
   es.addEventListener('error', (ev) => {
+    // Сетевой обрыв тоже приходит событием 'error', но без data: его разбирает onerror
+    // ниже. Раньше этот обработчик ловил его первым и показывал «поток прервался»,
+    // скрывая настоящую причину (и серверное сообщение, если оно было).
+    if (!ev.data) return;
     let message = 'поток прервался';
-    try { message = JSON.parse(ev.data).message || message; } catch (e) { /* это сетевой onerror */ }
+    try { message = JSON.parse(ev.data).message || message; } catch (e) { /* не наш кадр */ }
     es.close();
     eventSource = null;
     if (pending.parentElement) pending.remove();
@@ -433,7 +449,9 @@ function askStream(query, msg, stageText) {
     eventSource = null;
     if (pending.parentElement) pending.remove();
     if (!msg.querySelector('.view-answer')) {
-      msg.appendChild(errorBlock('соединение с сервером прервалось — запустите вопрос заново'));
+      msg.appendChild(errorBlock('соединение с сервером прервалось — запустите вопрос заново. ' +
+        'Если повторяется: откройте окно «База знаний — веб-панель», там причина ' +
+        'последней ошибки (трейс python).'));
     }
   };
 }
@@ -611,6 +629,9 @@ export function applyMode(mode, { rerun = true } = {}) {
     ? 'BM25 + bge-m3, без модели'
     : 'синтез ответа моделью, цитаты обязательны';
   $('#composerMode').textContent = mode === 'frags' ? 'модель не вызывается' : 'вызов модели, цитаты';
+  // строка «выбрано» показывает язык синтеза только в режиме «Синтез»: сообщаем
+  // панели о смене режима, чтобы она перерисовала подпись (syncScope в app.js)
+  document.dispatchEvent(new CustomEvent('kb:mode-changed', { detail: { mode } }));
   $('#q').placeholder = mode === 'frags'
     ? 'Найти фрагменты по базе: код ФР, объект, формулировка…'
     : 'Спросить по базе: код ФР, объект, договорённость…';

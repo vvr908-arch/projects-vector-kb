@@ -56,6 +56,75 @@ CHAT_MODEL: str = os.environ.get("KB_CHAT_MODEL") or _llm.get("chat_model") or "
 ANSWER_MODEL: str = os.environ.get("KB_ANSWER_MODEL") or _llm.get("answer_model") or CHAT_MODEL
 CHEAP_MODEL: str = os.environ.get("KB_CHEAP_MODEL") or _llm.get("cheap_model") or ANSWER_MODEL
 
+# --- язык синтеза и перевод цитат --------------------------------------------
+# Значения читаются из профиля при каждом вызове (а не один раз при импорте):
+# панель меняет их на лету, и следующий вопрос должен идти уже с новым языком.
+DEFAULT_LANGUAGE = "ru"
+FALLBACK_LANGUAGES = {"ru": "русский", "en": "английский", "auto": "как в вопросе"}
+
+
+def languages() -> dict[str, str]:
+    """Варианты языка синтеза: код → название (профиль: `llm.languages`)."""
+    conf = _pc.get("llm.languages", None)
+    out: dict[str, str] = {}
+    if isinstance(conf, dict):
+        for code, label in conf.items():
+            code = str(code).strip().lower()
+            if code and label is not None and str(label).strip():
+                out[code] = str(label).strip()
+    langs = out or dict(FALLBACK_LANGUAGES)
+    # «как в вопросе» — не язык, а режим: в селекте он всегда последний
+    if "auto" in langs:
+        langs["auto"] = langs.pop("auto")
+    return langs
+
+
+def synth_language() -> str:
+    """Действующий язык синтеза: окружение → профиль → `ru`; неизвестный код — дефолт."""
+    code = (os.environ.get("KB_SYNTH_LANG")
+            or _pc.get("llm.answer_language") or DEFAULT_LANGUAGE)
+    code = str(code).strip().lower()
+    langs = languages()
+    if code in langs:
+        return code
+    return DEFAULT_LANGUAGE if DEFAULT_LANGUAGE in langs else next(iter(langs))
+
+
+def translate_citations() -> bool:
+    """Переводить ли цитаты источников на язык синтеза (флаг профиля)."""
+    raw = os.environ.get("KB_TRANSLATE_QUOTES")
+    if raw is None:
+        raw = _pc.get("llm.translate_citations", False)
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on", "да")
+    return bool(raw)
+
+
+def synth_settings() -> dict:
+    """Текущие настройки синтеза для веб-панели (и значения по умолчанию)."""
+    langs = languages()
+    return {"language": synth_language(),
+            "translate_citations": translate_citations(),
+            "languages": [{"code": code, "label": label} for code, label in langs.items()],
+            "config": str(_pc.config_path() or "")}
+
+
+def save_synth_settings(language: str | None = None, translate_citations=None) -> dict:
+    """Сохранить язык синтеза и флаг перевода цитат в `project.yaml`.
+
+    Пишем в профиль, а не в память процесса: настройка должна действовать и в CLI,
+    и в боте после перезапуска. `set_value` правит одну строку, комментарии целы.
+    """
+    if language is not None:
+        code = str(language).strip().lower()
+        if code not in languages():
+            raise ValueError(f"неизвестный язык синтеза: {language}")
+        _pc.set_value("llm.answer_language", code)
+    if translate_citations is not None:
+        _pc.set_value("llm.translate_citations", bool(translate_citations))
+    _pc.reload()
+    return synth_settings()
+
 API_BASE: str = (os.environ.get("KB_API_BASE") or _prov.get("api_base")
                  or "https://api.1bitai.ru/v1").rstrip("/")
 

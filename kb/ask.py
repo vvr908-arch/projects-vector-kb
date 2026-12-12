@@ -18,15 +18,50 @@ def _cost(value) -> str:
 
 
 
-def _system_prompt() -> str:
-    """Системный промпт с подстановкой проекта из профиля (project.yaml)."""
-    return SYSTEM.replace("{INTRO}", project_config.project_intro())
+def _system_prompt(lang: str | None = None,
+                   translate_quotes: bool | None = None) -> str:
+    """Системный промпт: проект, язык синтеза и режим цитат — из профиля/запроса."""
+    code = (lang or config.synth_language()).strip().lower()
+    quotes = config.translate_citations() if translate_quotes is None else bool(translate_quotes)
+    return (SYSTEM.replace("{INTRO}", project_config.project_intro())
+                  .replace("{NO_ANSWER}", _phrase(REFUSAL, code))
+                  .replace("{LANG_RULES}", _lang_rules(code))
+                  .replace("{QUOTE_RULES}", _quote_rules(quotes, code)))
+
+
+def _lang_name(code: str) -> str:
+    return str(config.languages().get(code) or code)
+
+
+def _lang_rules(code: str) -> str:
+    """Финальный абзац промпта: на каком языке писать ответ."""
+    if code == "auto":
+        return ("Пиши на языке вопроса; если он неочевиден — по-русски. Кратко, без "
+                "вступлений; до 12 строк, если не просят подробнее.")
+    if code == "ru":
+        return ("Пиши по-русски, кратко, без вступлений; до 12 строк, если не просят "
+                "подробнее.")
+    return (f"Пиши ответ на языке: {_lang_name(code)} (код {code}). Коды ФР/ФТ/ЧТЗ, "
+            "номера, даты, формулы и точные наименования объектов переписывай как в "
+            "источнике и не переводи. Кратко, без вступлений; до 12 строк, если не "
+            "просят подробнее.")
+
+
+def _quote_rules(translate: bool, code: str) -> str:
+    """Правило о цитатах: дословно в оригинале или с переводом на язык синтеза."""
+    if not translate:
+        return ("Цитаты из фрагментов приводи дословно на языке оригинала и не переводи "
+                "их; перевод уместен только по прямой просьбе.")
+    target = "язык ответа" if code == "auto" else f"язык синтеза ({_lang_name(code)})"
+    return (f"Каждую дословную цитату из фрагмента переводи на {target}: сначала перевод "
+            "в кавычках, затем оригинал в скобках. Коды ФР/ФТ/ЧТЗ, номера, даты, формулы "
+            "и наименования объектов не переводи.")
 
 
 SYSTEM = """Ты — ассистент по проекту внедрения {INTRO}. Отвечай ТОЛЬКО по приведённым фрагментам.
 Правила:
 1. Каждое утверждение помечай ссылкой на фрагмент: [S1], [S2].
-2. Если в фрагментах нет ответа — скажи прямо: «в доступных материалах ответа нет» и укажи, каких данных не хватает. Не додумывай.
+2. Если в фрагментах нет ответа — скажи прямо: «{NO_ANSWER}» и укажи, каких данных не хватает. Не додумывай.
 3. Если фрагменты противоречат друг другу — покажи оба и отметь расхождение.
 4. Коды ФР, ФТ, ЧТЗ, номера страниц и наименования объектов переписывай точно, как во фрагменте.
 5. При каждом упоминании технического задания пиши его полное имя: «ЧТЗ <код ЧТЗ> <коды ФР>», например «ЧТЗ ШЛГ05 ТПП03», «ЧТЗ КАВ14 ПРД165». Голый код ЧТЗ («ШЛГ05») без слова «ЧТЗ» и без номеров ФР недопустим. Если ФР у задания несколько — перечисли все через запятую.
@@ -35,11 +70,32 @@ SYSTEM = """Ты — ассистент по проекту внедрения {
 7. Пометки «ответственный», «отв.», «задача на» — приводи с именем точно; если имени нет, так и скажи.
 8. Ссылайся только на те источники, где действительно есть ответ. Не перечисляй остальные и не пиши, что в них «упоминаний нет».
 9. Если в источниках нет ответа — начни ответ ровно со слова NOTFOUND, затем одной строкой объясни, чего не хватает. В этом случае не перечисляй источники и не пересказывай их содержимое.
+10. {QUOTE_RULES}
 
-Пиши по-русски, кратко, без вступлений; до 12 строк, если не просят подробнее."""
+{LANG_RULES}"""
 
 
 LAST: dict = {}   # последний вызов модели: для учёта расхода в боте и CLI
+
+# Служебные фразы отказа: их пишет код, а не модель, поэтому язык синтеза
+# подставляется здесь. Незнакомый язык — английский вариант: он нейтральнее.
+REFUSAL = {
+    "ru": "В доступных материалах ответа нет.",
+    "en": "No answer in the available materials.",
+}
+REFUSAL_EMPTY = {
+    "ru": "В доступных материалах ответа нет: поиск не нашёл релевантных фрагментов.",
+    "en": "No answer in the available materials: the search found no relevant fragments.",
+}
+REFUSAL_DOC = {
+    "ru": "В материалах по этому документу описания нет.",
+    "en": "The materials for this document do not describe it.",
+}
+
+
+def _phrase(bank: dict[str, str], code: str) -> str:
+    return bank.get(code) or bank["en"]
+
 
 FR_TAIL = (r"(?:\s+[А-ЯЁ]{2,4}\d{2,3}(?:[._]\d+)?"
            r"(?:[.,]\s*[А-ЯЁ]{2,4}\d{2,3}(?:[._]\d+)?)*)?")
@@ -293,7 +349,8 @@ def ask(question: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
         project=None, threshold: float = config.COS_THRESHOLD,
         model: str | None = None, history: list[dict] | None = None,
         verified: str | None = None, date_from=None, date_to=None,
-        under=None) -> dict:
+        under=None, lang: str | None = None,
+        translate_quotes: bool | None = None) -> dict:
     started = time.monotonic()
     search_query = question
     # короткий вопрос («а там что?») сам по себе не ищется — опираемся на предыдущий
@@ -304,21 +361,31 @@ def ask(question: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
                          folder=folder, project=project, threshold=threshold,
                          date_from=date_from, date_to=date_to, under=under)
     return answer_from_hits(hits, question, model=model, history=history,
-                            verified=verified, started=started)
+                            verified=verified, started=started, lang=lang,
+                            translate_quotes=translate_quotes)
 
 
 def answer_from_hits(hits: list[dict], question: str, *, model: str | None = None,
                      history: list[dict] | None = None, verified: str | None = None,
-                     hint: str | None = None, started: float | None = None) -> dict:
+                     hint: str | None = None, started: float | None = None,
+                     lang: str | None = None,
+                     translate_quotes: bool | None = None) -> dict:
     """Синтез ответа по уже найденным фрагментам, без нового поиска.
+
+    `lang` — код языка синтеза (из `llm.languages` профиля), `translate_quotes` —
+    давать ли цитаты с переводом. Оба параметра приходят из веб-панели и CLI;
+    без них берутся настройки проекта.
 
     Нужен TUI-команде /анализ: она разбирает моделью ту выдачу, которую пользователь
     уже видит, — иначе поиск идёт второй раз и источники не совпадают с номерами.
     """
     started = started if started is not None else time.monotonic()
+    code = (lang or config.synth_language()).strip().lower()
+    quotes = config.translate_citations() if translate_quotes is None else bool(translate_quotes)
     if not hits:
-        return {"answer": "В доступных материалах ответа нет: поиск не нашёл релевантных фрагментов.",
+        return {"answer": _phrase(REFUSAL_EMPTY, code),
                 "hits": [], "groups": [], "found": False, "usage": {},
+                "lang": code, "translate_citations": quotes,
                 "elapsed": time.monotonic() - started}
 
     groups = group_hits(hits, question=question)
@@ -339,7 +406,8 @@ def answer_from_hits(hits: list[dict], question: str, *, model: str | None = Non
     user = f"{context}{pin}{ask_line}Вопрос: {question}\n\nИсточники:\n\n{_context(groups)}"
 
     res = embed.chat(
-        [{"role": "system", "content": _system_prompt()}, {"role": "user", "content": user}],
+        [{"role": "system", "content": _system_prompt(code, quotes)},
+         {"role": "user", "content": user}],
         model=model or config.CHAT_MODEL, max_tokens=4000, temperature=0.2,
     )
     text = res["content"].strip()
@@ -353,12 +421,11 @@ def answer_from_hits(hits: list[dict], question: str, *, model: str | None = Non
         text = re.sub(r"\((?:[\s,;]*|например[\s,;]*)\)", "", text)  # пустые скобки
         text = re.sub(r"\s+([.,;])", r"\1", text)
         text = re.sub(r",(\s*,)+", ",", text)
-        text = "В доступных материалах ответа нет." + (" " + text if text else "")
+        text = _phrase(REFUSAL, code) + (" " + text if text else "")
     text = _expand_chtz(text)
     related = _related(groups, question) if refused else []
     if related:
-        text = text.replace("В доступных материалах ответа нет.",
-                            "В материалах по этому документу описания нет.")
+        text = text.replace(_phrase(REFUSAL, code), _phrase(REFUSAL_DOC, code))
     document = None
     if refused and groups:
         doc_group = (next((g for g in groups
@@ -391,6 +458,7 @@ def answer_from_hits(hits: list[dict], question: str, *, model: str | None = Non
             "related": related, "document": document,
             "code_links": _code_links(groups, text),
             "usage": res["usage"], "model": res["model"], "answer": text,
+            "lang": code, "translate_citations": quotes,
             "elapsed": elapsed}
 
 

@@ -1620,9 +1620,15 @@ def find(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
     return out
 
 
-def synthesize(raw_hits: list[dict], question: str, *, model: str | None = None) -> dict:
-    """Синтез ответа по уже найденной выдаче: номера S1…S соответствуют ленте."""
-    res = ask_mod.answer_from_hits(raw_hits, question, model=model)
+def synthesize(raw_hits: list[dict], question: str, *, model: str | None = None,
+               lang: str | None = None, translate_quotes: bool | None = None) -> dict:
+    """Синтез ответа по уже найденной выдаче: номера S1…S соответствуют ленте.
+
+    `lang`/`translate_quotes` — настройки языка синтеза и перевода цитат: панель
+    передаёт их с каждым вопросом, поэтому менять их можно без перезапуска сервера.
+    """
+    res = ask_mod.answer_from_hits(raw_hits, question, model=model,
+                                   lang=lang, translate_quotes=translate_quotes)
     con = store.connect()
     try:
         payload_hits = [hit_payload(con, h, question) for h in res.get("hits") or []]
@@ -1643,6 +1649,7 @@ def synthesize(raw_hits: list[dict], question: str, *, model: str | None = None)
             "usage": usage, "elapsed": res.get("elapsed"),
             "model": res.get("model"), "document": res.get("document"),
             "related": res.get("related") or [],
+            "lang": res.get("lang"), "translate_citations": res.get("translate_citations"),
             "code_links": res.get("code_links") or []}
 
 
@@ -1650,19 +1657,24 @@ def ask(question: str, *, k: int = 6, sources=None, chtz=None, fr=None,
         date_from=None, date_to=None, project=None, model: str | None = None,
         author=None, has_att=None, doc_id=None,
         section=None, under=None, author_role=None,
-        limit: int | None = None, offset: int = 0, wider: bool = False) -> dict:
+        limit: int | None = None, offset: int = 0, wider: bool = False,
+        lang: str | None = None, translate_quotes: bool | None = None) -> dict:
     """Синтез ответа по найденным фрагментам.
 
     `limit`/`offset`/`wider`/`section`/`under`/`author_role` принимаются потому, что
     панель передаёт сюда общий набор параметров поиска (`/api/ask?…`): без них падало
     `TypeError: ask() got an unexpected keyword argument 'limit'`. Синтез всегда идёт
     по `k` фрагментам, поэтому постраничность здесь не применяется.
+
+    `lang`/`translate_quotes` — язык синтеза и перевод цитат: входят в ключ кэша,
+    иначе ответ на русском вернулся бы из кэша на английский запрос.
     """
     params = {"q": question.strip(), "k": k, "sources": sorted(sources or []),
               "chtz": chtz, "fr": fr, "from": date_from, "to": date_to,
               "project": project, "author": author, "att": has_att,
               "doc": doc_id, "section": section, "under": sorted(under or []),
-              "role": author_role, "kind": "ask"}
+              "role": author_role, "kind": "ask",
+              "lang": lang or "", "tq": translate_quotes}
     key = "ask:" + _search_key(params)
     cached = _cache_get(_search_cache, key)
     if cached is not None:
@@ -1674,7 +1686,8 @@ def ask(question: str, *, k: int = 6, sources=None, chtz=None, fr=None,
                    date_from=date_from, date_to=date_to, project=project,
                    author=author, has_att=has_att, doc_id=doc_id,
                    section=section, under=under, author_role=author_role)
-    out = synthesize(raw, question, model=model)
+    out = synthesize(raw, question, model=model, lang=lang,
+                     translate_quotes=translate_quotes)
     out["ms"] = round((time.perf_counter() - t0) * 1000)
     out["cached"] = False
     out["search_ms"] = search.LAST_TIMINGS.get("search_ms")

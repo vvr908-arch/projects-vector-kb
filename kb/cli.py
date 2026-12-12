@@ -529,7 +529,8 @@ def cmd_ask(args) -> None:
     ask_params = {key: value for key, value in params.items() if key != "doc_id"}  # ask не знает doc_id
     try:
         result = ask_mod.ask(args.query, k=args.k, threshold=args.threshold,
-                             model=args.model, **ask_params)
+                             model=args.model, lang=args.lang,
+                             translate_quotes=args.translate_quotes, **ask_params)
     except Exception as e:      # нет сети / провайдер модели недоступен: синтез невозможен
         print(f"синтез ответа недоступен ({type(e).__name__}: {e}).")
         print("поиск локальный, он работает — показываю найденные фрагменты:\n")
@@ -854,6 +855,12 @@ def main(argv=None) -> int:
     as_.add_argument("query")
     _add_search_args(as_, batch=False)
     as_.add_argument("--model", help="модель бит (hosted)")
+    # язык синтеза и перевод цитат: без флагов действует project.yaml (llm.*)
+    as_.add_argument("--lang", help="язык синтеза: код из llm.languages (ru, en, auto…)")
+    as_.add_argument("--translate-quotes", dest="translate_quotes", action="store_const",
+                     const=True, default=None, help="цитаты с переводом на язык синтеза")
+    as_.add_argument("--no-translate-quotes", dest="translate_quotes", action="store_const",
+                     const=False, default=None, help="цитаты в оригинале")
     as_.set_defaults(func=cmd_ask)
 
     args = ap.parse_args(argv)

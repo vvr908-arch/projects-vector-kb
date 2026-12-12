@@ -168,6 +168,12 @@ function syncScope() {
     const roleLabel = { author: 'автор реплик', member: 'участник' }[state.authorRole] || 'участник';
     extra.push(`${roleLabel}: ${state.author}`);
   }
+  // язык синтеза виден в строке выдачи только там, где он действует — в «Синтезе»
+  if (state.mode === 'ask' && state.lang) {
+    const lang = (state.synthLangs || []).find((l) => l.code === state.lang);
+    extra.push('язык синтеза: ' + (lang ? lang.label : state.lang) +
+      (state.translateQuotes ? ' · цитаты с переводом' : ''));
+  }
   $('#scopeInfo').textContent = 'выбрано: ' + srcText + (extra.length ? ' · ' + extra.join(' · ') : '');
   $('#scopeInfo').title = $('#scopeInfo').textContent;   // полный текст: в поле он обрезан
   $('#dates').classList.toggle('on', Boolean(state.from || state.to));
@@ -347,6 +353,40 @@ function initFilters() {
 
   $('#kSel').addEventListener('change', (e) => { state.k = Number(e.target.value) || 5; });
 
+  // --- язык синтеза и перевод цитат -------------------------------------------
+  // Обе настройки живут в project.yaml: панель их показывает, меняет и сохраняет
+  // через /api/settings/synth, поэтому выбор действует и в CLI, и в боте.
+  // На текущий ответ переключение не влияет — только на следующий вопрос.
+  $('#langSel')?.addEventListener('change', async (e) => {
+    const code = e.target.value;
+    const name = e.target.selectedOptions[0] ? e.target.selectedOptions[0].textContent : code;
+    state.lang = code;
+    syncScope();
+    try {
+      await api('/api/settings/synth', { method: 'POST',
+        body: JSON.stringify({ language: code }) });
+      toast('Язык синтеза: ' + name + ' · применится к следующему вопросу');
+    } catch (err) {
+      toast('Не удалось сохранить язык синтеза: ' + (err.message || err));
+    }
+  });
+
+  $('#tqToggle')?.addEventListener('click', async () => {
+    state.translateQuotes = !state.translateQuotes;
+    $('#tqToggle').classList.toggle('on', state.translateQuotes);
+    $('#tqToggle').setAttribute('aria-checked', state.translateQuotes ? 'true' : 'false');
+    syncScope();
+    try {
+      await api('/api/settings/synth', { method: 'POST',
+        body: JSON.stringify({ translate_citations: state.translateQuotes }) });
+      toast(state.translateQuotes
+        ? 'Цитаты источников будут с переводом на язык синтеза'
+        : 'Цитаты источников — в оригинале');
+    } catch (err) {
+      toast('Не удалось сохранить флаг перевода цитат: ' + (err.message || err));
+    }
+  });
+
   $('#attToggle').addEventListener('click', () => {
     state.onlyAtt = !state.onlyAtt;
     $('#attToggle').classList.toggle('on', state.onlyAtt);
@@ -430,6 +470,39 @@ async function loadProjects() {
   } catch (e) {
     toast('Проекты не загрузились: ' + (e.message || e));
   }
+}
+
+// Язык синтеза и перевод цитат: значения из project.yaml (llm.answer_language,
+// llm.translate_citations) и варианты для селекта — из llm.languages.
+async function loadSynthSettings() {
+  try {
+    const d = await api('/api/settings/synth');
+    state.synthLangs = d.languages || [];
+    state.lang = d.language || '';
+    state.translateQuotes = !!d.translate_citations;
+  } catch (e) {
+    // настройка не критична для поиска: панель работает и без неё, поля скрыты
+    state.synthLangs = [];
+  }
+  renderSynthOpts();
+}
+
+function renderSynthOpts() {
+  const sel = $('#langSel');
+  const tq = $('#tqToggle');
+  const empty = !(state.synthLangs || []).length;
+  if (sel) {
+    sel.hidden = empty;
+    sel.innerHTML = (state.synthLangs || []).map((l) =>
+      `<option value="${escapeHtml(l.code)}">${escapeHtml(l.label)}</option>`).join('');
+    if (!empty && state.lang) sel.value = state.lang;
+  }
+  if (tq) {
+    tq.hidden = empty;
+    tq.classList.toggle('on', state.translateQuotes);
+    tq.setAttribute('aria-checked', state.translateQuotes ? 'true' : 'false');
+  }
+  syncScope();
 }
 
 async function loadSources() {
@@ -585,6 +658,8 @@ async function boot() {
   initSources();
   initJobs();
   applyMode('frags', { rerun: false });
+  // режим меняет состав подписи «выбрано» (язык синтеза — только в «Синтезе»)
+  document.addEventListener('kb:mode-changed', () => syncScope());
   // после любого изменения индекса (ингест, сборка, удаление источника) агрегаты
   // и панель источников перечитываются сами
   document.addEventListener('kb:index-updated', () => {
@@ -593,6 +668,7 @@ async function boot() {
     loadHealth();
   });
   try {
+    await loadSynthSettings();     // язык синтеза и цитаты: до первого syncScope
     await loadProjects();
     // метки источников — до отрисовки чипов и дерева: иначе там торчит slug
     await loadRegistry();
