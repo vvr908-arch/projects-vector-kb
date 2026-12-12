@@ -602,6 +602,11 @@ def save_vectors(mat: np.ndarray) -> None:
 
 
 def load_vectors() -> np.ndarray:
+    if not config.VEC_PATH.exists():
+        # Сообщение должно быть действием, а не путём: этот текст доходит до панели.
+        raise FileNotFoundError(
+            f"матрица векторов не найдена: {config.VEC_PATH}. Индекс без эмбеддингов — "
+            f"пересоберите его: python -m kb.cli build")
     return np.load(config.VEC_PATH, mmap_mode="r")
 
 

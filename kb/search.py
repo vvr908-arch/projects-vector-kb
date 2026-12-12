@@ -803,7 +803,18 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
         print(f"поиск: эмбеддер недоступен ({type(e).__name__}: {e}) — только лексический поиск",
               file=sys.stderr, flush=True)
     t_after_embed = _t.perf_counter()
-    mat = store.load_vectors()
+    # Матрица векторов может отсутствовать (индекс пересобирается, файл удалён, сборка
+    # не дошла до сохранения). Это не повод ронять весь поиск: как и при недоступном
+    # эмбеддере, отдаём лексику и помечаем выдачу degraded.
+    try:
+        mat = store.load_vectors()
+    except Exception as e:                      # noqa: BLE001 — нет файла / битый .npy
+        mat = None
+        q_vec = None
+        degraded = True
+        print(f"поиск: матрица векторов недоступна ({type(e).__name__}: {e}) — "
+              f"только лексический поиск", file=sys.stderr, flush=True)
+
     if q_vec is None:
         vec = []
     elif allowed_set is None:
@@ -1257,9 +1268,9 @@ def _neighbour_hits(con, query: str, hits: list[dict], limit: int = 15,
         return {}
     try:
         q_vec = embed.embed_one_cached(query)
-    except Exception:                       # нет сети/ключа — «шире» просто не расширит
+        mat = store.load_vectors()
+    except Exception:                       # нет сети/ключа/матрицы — «шире» просто не расширит
         return {}
-    mat = store.load_vectors()
     have = {h.get("id") for h in hits}
     out: dict[int, list[dict]] = {}
     total = 0
