@@ -41,10 +41,35 @@
       </div>
 
       <div class="filters">
+        <!-- Отбор по источникам: одна кнопка-сводка + короткие плашки только
+             выбранных. Полный список с поиском и группами — в поповере: при
+             28–40 источниках плашки в строке съедали весь экран и выдавливали
+             поле поиска за нижний край панели. -->
         <div class="chips" id="chips">
           <span class="chip all" id="chipAll" title="Включить / выключить все источники">
             <span class="sw" style="background:currentColor"></span>ВСЁ
           </span>
+          <span class="subwrap">
+            <button class="btn tiny ghost srcbtn" id="srcBtn" aria-haspopup="dialog" aria-expanded="false"
+                    title="Отбор по источникам: полный список с поиском и группами">
+              <span class="ico">▦</span> <span id="srcLabel">все источники</span>
+              <span class="caret2">▾</span>
+            </button>
+            <div class="popover hidden" id="srcPop" role="dialog" aria-label="Источники">
+              <div class="pop-head">
+                <input class="inp" id="srcQ" placeholder="найти источник…" autocomplete="off">
+                <button class="btn tiny" id="srcAllT" title="Выбрать все источники">все</button>
+                <button class="btn tiny" id="srcNoneT" title="Снять все источники (поиск пойдёт по всем)">снять</button>
+                <button class="pop-close" id="srcClose" title="Закрыть (Esc)" aria-label="Закрыть">✕</button>
+              </div>
+              <div class="pop-list" id="srcList"><div class="loading">читаю источники…</div></div>
+              <div class="pop-foot">
+                <span id="srcCount">—</span>
+                <button class="btn tiny" id="srcApply">готово</button>
+              </div>
+            </div>
+          </span>
+          <span class="chipsel" id="chipsSel"></span>
         </div>
         <div class="row">
           <select class="sel" id="kSel" title="Сколько фрагментов показать">

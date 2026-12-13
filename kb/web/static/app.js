@@ -21,29 +21,308 @@ function initTheme() {
 
 // ------------------------------------------------------------------ источники
 
-function chipsRender() {
-  const box = $('#chips');
-  box.querySelectorAll('.chip[data-src]').forEach((n) => n.remove());
-  // под-источники (страницы-реестры Confluence) отдельными чипами не показываем:
-  // они живут внутри своего пространства, и фильтр по пространству их уже включает
-  const items = state.sources.filter((s) => !s.parent).slice()
+// Отбор источников: в строке — кнопка-сводка и короткие плашки только выбранных.
+// Полный список (с поиском, группами и счётчиками) живёт в поповере: у проекта
+// бывает 30–40 корпусов, и плашка на каждый занимала весь экран, выдавливая поле
+// поиска за нижний край панели.
+const SRC_NUM_RE = /^\s*(\d{1,2}(?:[._]\d{1,2})*)\s*[.\-–—:]?\s*/;
+
+// Название источника бывает составным: «01 Методические рекомендации · 01.1
+// Международные организации». Для плашек и списка берём нижний уровень и номер
+// из него — иначе все «01.x» выглядят одинаково.
+function srcParts(s) {
+  const full = String(s.label || sourceLabel(s.source) || s.source);
+  const leaf = sourceLeaf({ source: s.source, label: full });
+  const m = leaf.match(SRC_NUM_RE);
+  return {
+    full,
+    leaf,
+    num: m ? m[1].replace('_', '.') : '',
+    rest: m ? leaf.slice(m[0].length).trim() : leaf,
+  };
+}
+
+// Короткая метка источника: номер («01.1», «03.04»), иначе — первые слова.
+// Одинаковые номера у разных корпусов различаем началом названия.
+function shortLabels(items) {
+  const out = new Map();
+  const seen = new Map();
+  items.forEach((s) => {
+    const p = srcParts(s);
+    if (!p.num) {
+      out.set(s.source, p.rest.split(/\s+/).slice(0, 2).join(' ').slice(0, 16));
+      return;
+    }
+    const dup = (seen.get(p.num) || 0) + 1;
+    seen.set(p.num, dup);
+    out.set(s.source, dup > 1 ? `${p.num} · ${p.rest.slice(0, 9)}` : p.num);
+  });
+  return out;
+}
+
+function sourcesForChips() {
+  return state.sources.filter((s) => !s.parent).slice()
     .sort((a, b) => sourceSort({ source: a.source, label: a.label },
                                { source: b.source, label: b.label }));
-  items.forEach((s) => {
-    const full = s.label || sourceLabel(s.source);
-    const chip = document.createElement('span');
-    chip.className = 'chip' + (state.selected.has(s.source) ? ' on' : '');
-    chip.dataset.src = s.source;
-    // в плашке — только нижний уровень имени: полное «01 Методические рекомендации ·
-    // 01.3 Российские фонды» не влезает в строку фильтров
-    chip.innerHTML = `${escapeHtml(sourceLeaf({ source: s.source, label: full }))} <span class="n">${nfmt(s.chunks)}</span>`;
-    chip.title = `${full} · ${nfmt(s.docs)} документов`;
-    box.appendChild(chip);
-  });
+}
+
+function chipsRender() {
+  const items = sourcesForChips();
+  const sel = items.filter((s) => state.selected.has(s.source));
+  const all = items.length > 0 && sel.length === items.length;
+
+  const box = $('#chipsSel');
+  if (box) {
+    box.innerHTML = '';
+    if (!all && sel.length) {
+      const shorts = shortLabels(items);
+      sel.slice(0, 12).forEach((s) => {
+        const full = s.label || sourceLabel(s.source);
+        const chip = el('span', 'chip on');
+        chip.dataset.src = s.source;
+        chip.title = `${full} · ${nfmt(s.chunks)} фрагментов · клик — оставить только этот`;
+        chip.innerHTML = `<span class="k">${escapeHtml(shorts.get(s.source) || '')}</span>` +
+          `<span class="n">${nfmt(s.chunks)}</span><b class="x" title="убрать из отбора">×</b>`;
+        box.appendChild(chip);
+      });
+      if (sel.length > 12) {
+        const more = el('span', 'chip more', `+${sel.length - 12}`);
+        more.title = `ещё ${sel.length - 12} источников — открыть список`;
+        more.dataset.more = '1';
+        box.appendChild(more);
+      }
+    }
+  }
+  syncSourceLabel();
   syncScope();
-  // раздел Confluence показываем только когда Confluence выбран в источниках
   if (typeof loadSections === 'function') loadSections();
 }
+
+// Подпись кнопки-сводки: сколько источников в отборе.
+function syncSourceLabel() {
+  const items = sourcesForChips();
+  const sel = items.filter((s) => state.selected.has(s.source));
+  const lbl = $('#srcLabel');
+  if (lbl) {
+    const all = items.length > 0 && sel.length === items.length;
+    lbl.textContent = !sel.length ? 'все источники'
+      : all ? `все источники · ${items.length}`
+            : `источники: ${sel.length} из ${items.length}`;
+  }
+  const btn = $('#srcBtn');
+  if (btn) {
+    btn.classList.toggle('on', sel.length > 0 && sel.length < items.length);
+    btn.title = !sel.length ? 'Ничего не отобрано — поиск по всем источникам'
+      : `Отобрано ${sel.length} из ${items.length}: полный список с поиском`;
+  }
+  const cnt = $('#srcCount');
+  if (cnt) {
+    cnt.textContent = !sel.length ? 'ничего не отобрано — ищем по всем'
+      : `выбрано: ${sel.length} из ${items.length}`;
+  }
+}
+
+// ------------------------------------------------ поповер отбора источников
+
+let srcQ = '';
+// раскрытые группы (номер раздела): по умолчанию свёрнуты — иначе 40+ строк
+// в списке приходится прокручивать, не видя структуры
+const SRC_GROUPS_OPEN = new Set();
+
+// Группировка «по умолчанию» — по общему началу названия, а не по номеру:
+// «01.1 Методические рекомендации…», «03.2 Методические рекомендации…» и
+// «04.1 Методические рекомендации…» лежат в разных разделах, но это один тип
+// методички — искать их удобнее вместе. Номер остаётся в строке источника.
+const LEAD_STOP = new Set(['по', 'и', 'для', 'в', 'на', 'с', 'о', 'об', 'от', 'к', 'из',
+  'при', 'или', 'за', 'под', 'над', 'как', 'the', 'of', 'and', 'a', 'to', 'in']);
+
+function sourcePrefix(s) {
+  const p = srcParts(s);
+  const words = p.rest.split(/\s+/).filter(Boolean);
+  const picked = [];
+  for (const w of words) {
+    // служебное слово обрывает префикс: «Отчеты с использованием…» → «Отчеты»
+    if (picked.length && LEAD_STOP.has(w.toLowerCase())) break;
+    picked.push(w);
+    if (picked.length >= 2) break;
+  }
+  return picked.join(' ') || p.rest;
+}
+
+function capitalize(s) {
+  const t = String(s || '');
+  return t ? t[0].toUpperCase() + t.slice(1) : t;
+}
+
+
+// Чекбокс группы отражает состав: все / никто / часть (indeterminate).
+function updateGroupState(grp) {
+  if (!grp) return;
+  const boxes = Array.from(grp.querySelectorAll('.pop-kids input'));
+  const on = boxes.filter((b) => b.checked).length;
+  const gb = grp.querySelector('.pop-head-row input');
+  if (!gb) return;
+  gb.checked = on === boxes.length;
+  gb.indeterminate = on > 0 && on < boxes.length;
+  grp.classList.toggle('part', on > 0 && on < boxes.length);
+}
+
+function srcRow(s, shorts) {
+  const p = srcParts(s);
+  const row = el('label', 'pop-row');
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.checked = state.selected.has(s.source);
+  const code = el('span', 'code', p.num || shorts.get(s.source) || '');
+  const nm = el('span', 'nm', p.rest);
+  nm.title = p.full;
+  cb.onchange = () => {
+    if (cb.checked) state.selected.add(s.source);
+    else state.selected.delete(s.source);
+    row.classList.toggle('off', !cb.checked);
+    updateGroupState(row.closest('.pop-grp'));
+    chipsRender();
+  };
+  row.appendChild(cb);
+  row.appendChild(code);
+  row.appendChild(nm);
+  row.appendChild(el('span', 'cnt', nfmt(s.chunks || 0)));
+  row.classList.toggle('off', !cb.checked);
+  return row;
+}
+
+// Группа = раздел («01 · Методические рекомендации»): чекбокс включает/выключает
+// весь раздел, стрелка разворачивает список источников внутри.
+function srcGroup(key, title, members, shorts, forceOpen) {
+  const grp = el('div', 'pop-grp');
+  grp.dataset.key = key;
+  const open = forceOpen || SRC_GROUPS_OPEN.has(key);
+  grp.classList.toggle('open', open);
+
+  const head = el('div', 'pop-row pop-head-row');
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  const on = members.filter((s) => state.selected.has(s.source)).length;
+  cb.checked = on === members.length;
+  cb.indeterminate = on > 0 && on < members.length;
+  const caret = el('span', 'grp-caret', open ? '▾' : '▸');
+  const nm = el('span', 'nm', title);
+  nm.title = members.map((s) => srcParts(s).full).join('\n');
+  const total = members.reduce((acc, s) => acc + (s.chunks || 0), 0);
+  const cnt = el('span', 'cnt', nfmt(total));
+  head.appendChild(cb);
+  head.appendChild(caret);
+  head.appendChild(nm);
+  head.appendChild(cnt);
+
+  cb.onchange = () => {
+    members.forEach((s) => (cb.checked ? state.selected.add(s.source) : state.selected.delete(s.source)));
+    renderSrcList();
+    chipsRender();
+  };
+  head.onclick = (e) => {
+    if (e.target === cb) return;              // галочку обрабатывает onchange
+    const kids = grp.querySelector('.pop-kids');
+    const nowOpen = kids.hidden;
+    kids.hidden = !nowOpen;
+    caret.textContent = nowOpen ? '▾' : '▸';
+    grp.classList.toggle('open', nowOpen);
+    if (nowOpen) SRC_GROUPS_OPEN.add(key);
+    else SRC_GROUPS_OPEN.delete(key);
+  };
+
+  const kids = el('div', 'pop-kids');
+  kids.hidden = !open;
+  members.forEach((s) => kids.appendChild(srcRow(s, shorts)));
+  grp.appendChild(head);
+  grp.appendChild(kids);
+  return grp;
+}
+
+function renderSrcList() {
+  const box = $('#srcList');
+  if (!box) return;
+  const items = sourcesForChips();
+  const shorts = shortLabels(items);
+  const q = srcQ.trim().toLowerCase();
+  const shown = items.filter((s) => {
+    if (!q) return true;
+    const p = srcParts(s);
+    return (p.full + ' ' + p.leaf + ' ' + s.source).toLowerCase().includes(q);
+  });
+  box.innerHTML = '';
+  if (!shown.length) {
+    box.appendChild(el('div', 'loading', q ? 'ничего не найдено' : 'источников нет'));
+    syncSourceLabel();
+    return;
+  }
+  // При поиске — плоский список без групп: пользователь ищет конкретный
+  // источник, и «Прочее · 2» из результатов только мешает.
+  if (q) {
+    shown.forEach((s) => box.appendChild(srcRow(s, shorts)));
+    syncSourceLabel();
+    return;
+  }
+  // Группы — по общему началу названия. Одиночки (уникальный префикс) собираем
+  // в «Прочее», чтобы список не превращался в десяток групп из одной строки.
+  const groups = new Map();
+  shown.forEach((s) => {
+    const title = sourcePrefix(s);
+    const key = title.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { title, members: [] });
+    groups.get(key).members.push(s);
+  });
+  const loose = [];
+  groups.forEach((g, key) => {
+    if (g.members.length > 1) return;
+    groups.delete(key);
+    loose.push(...g.members);
+  });
+  groups.forEach((g, key) => {
+    // при поиске состав групп меняется — раскрываем то, что нашли
+    box.appendChild(srcGroup(key, capitalize(g.title), g.members, shorts, Boolean(q)));
+  });
+  if (loose.length) {
+    box.appendChild(srcGroup('~other', `Прочее · ${loose.length}`, loose, shorts, Boolean(q) || SRC_GROUPS_OPEN.has('~other')));
+  }
+  syncSourceLabel();
+}
+
+function initSourceFilter() {
+  const btn = $('#srcBtn');
+  const pop = $('#srcPop');
+  if (!btn || !pop) return;
+  const toggle = (show) => {
+    const open = show === undefined ? pop.classList.contains('hidden') : show;
+    pop.classList.toggle('hidden', !open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) { renderSrcList(); $('#srcQ').focus(); }
+  };
+  btn.onclick = (e) => { e.stopPropagation(); toggle(); };
+  document.addEventListener('click', (e) => {
+    if (!pop.classList.contains('hidden') && !e.target.closest('#srcPop') && !e.target.closest('#srcBtn')) toggle(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !pop.classList.contains('hidden')) { toggle(false); btn.focus(); }
+  });
+  $('#srcApply').onclick = () => toggle(false);
+  $('#srcClose').onclick = () => toggle(false);
+  $('#srcAllT').onclick = () => {
+    state.sources.forEach((s) => state.selected.add(s.source));
+    renderSrcList();
+    chipsRender();
+  };
+  $('#srcNoneT').onclick = () => {
+    state.selected.clear();
+    renderSrcList();
+    chipsRender();
+  };
+  $('#srcQ').addEventListener('input', (e) => {
+    srcQ = e.target.value;
+    renderSrcList();
+  });
+}
+
 
 function allSelected() {
   return state.sources.length > 0 && state.sources.every((s) => state.selected.has(s.source));
@@ -311,33 +590,26 @@ function initFilters() {
       const turnOn = !allSelected();
       state.sources.forEach((s) => (turnOn ? state.selected.add(s.source) : state.selected.delete(s.source)));
       chipsRender();
+      if (!$('#srcPop').classList.contains('hidden')) renderSrcList();
       return;
     }
+    // «+N» — плашек больше, чем влезает в строку: открываем полный список
+    if (chip.dataset.more) { $('#srcBtn').click(); return; }
     const src = chip.dataset.src;
     if (!src) return;
-    if (allSelected() && state.selected.has(src)) {
-      // выбрано «всё» → клик по источнику означает «оставить ТОЛЬКО его». Раньше первое
-      // нажатие просто ВЫКЛЮЧАЛО источник: пользователь жал «ЧТЗ», поиск шёл без ЧТЗ,
-      // и выглядело это как «в разделе ЧТЗ ничего не находится».
-      state.selected = new Set([src]);
+    if (e.target.closest('.x')) {
+      // крестик на плашке — убрать ровно этот источник
+      state.selected.delete(src);
+      if (!state.selected.size) state.selected = new Set(state.sources.map((s) => s.source));
       chipsRender();
-      syncScope();
-      loadSections();
+      if (!$('#srcPop').classList.contains('hidden')) renderSrcList();
       return;
     }
-    if (state.selected.has(src)) state.selected.delete(src);
-    else state.selected.add(src);
-    chip.classList.toggle('on');
-    if (state.selected.size === 0) {
-      // сняли последний источник — это не «ничего не искать», а «вернуть все»:
-      // пустой отбор давал '__none__' и пустую выдачу без объяснения
-      state.sources.forEach((s) => state.selected.add(s.source));
-      chipsRender();
-    }
-    syncScope();
-    // состав источников изменился → список разделов Confluence перечитывается,
-    // если Confluence в отборе (иначе фильтр раздела просто скрыт)
-    loadSections();
+    // клик по самой плашке — оставить ТОЛЬКО её: так быстрее, чем снимать
+    // остальные по одному, и совпадает с прежним поведением чипов
+    state.selected = new Set([src]);
+    chipsRender();
+    if (!$('#srcPop').classList.contains('hidden')) renderSrcList();
   });
 
   $('#proj').addEventListener('change', (e) => {
@@ -652,6 +924,7 @@ function hideBuildBanner() {
 async function boot() {
   initTheme();
   initFilters();
+  initSourceFilter();
   initSubFilter();
   initChat();
   initTree();
