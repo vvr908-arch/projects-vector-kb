@@ -20,8 +20,8 @@ from pathlib import Path
 import requests
 
 from . import ask as ask_mod
-from . import config, project_config, scopes, search, store
-from .aliases import apply_alias
+from . import config, project_config, ref_links, research as research_mod, scopes, search, store
+from .aliases import ALIASES, apply_alias
 
 _HERE = Path(__file__).resolve().parent
 ENV = _HERE / "bot.env"
@@ -44,7 +44,10 @@ def token() -> str:
         raise SystemExit("нет kb/bot.env с BOT_TOKEN=...")
     for line in ENV.read_text(encoding="utf-8").splitlines():
         if line.strip().startswith("BOT_TOKEN="):
-            return line.split("=", 1)[1].strip()
+            value = line.split("=", 1)[1].strip()
+            if not value:
+                raise SystemExit("BOT_TOKEN в kb/bot.env пустой: впишите токен от @BotFather")
+            return value
     raise SystemExit("BOT_TOKEN не найден в kb/bot.env")
 
 
@@ -82,7 +85,15 @@ def proxy_candidates() -> list:
     raw = env_value("BOT_PROXY")
     order: list = []
     if raw:
-        order.append(None if raw.lower() in ("direct", "none", "off") else raw)
+        if raw.lower() in ("direct", "none", "off"):
+            order.append(None)
+        else:
+            # BOT_PROXY может быть списком через запятую: публичные SOCKS5 живут
+            # днями, поэтому перебираем по порядку, а не полагаемся на один адрес.
+            for item in raw.split(","):
+                item = item.strip()
+                if item and item not in order:
+                    order.append(item)
     for cand in (None, DEFAULT_PROXY):
         if cand not in order:
             order.append(cand)
@@ -176,7 +187,10 @@ def format_sources(groups: list[dict], used: set[int] | None = None, limit: int 
         ids = [x for x in (g.get("ids") or []) if x] or [(g.get("first") or {}).get("id")]
         ids = [x for x in ids if x]
         id_note = f" · id {ids[0]}" if ids else ""
-        lines.append(f"[S{i}] {link(g['label'], g.get('url'))}{esc(id_note)}")
+        # плашку [S1] тоже делаем ссылкой: в Telegram удобно тапнуть по метке,
+        # а не искать название в конце строки
+        mark = link(f"[S{i}]", g.get("url")) if g.get("url") else f"[S{i}]"
+        lines.append(f"{mark} {link(g['label'], g.get('url'))}{esc(id_note)}")
     return "\n".join(lines)
 
 
@@ -227,7 +241,11 @@ def chat_state(chat_id: int | None) -> dict:
     if st is None:
         if len(CHAT_STATE) >= STATE_MAX:          # вытесняем самый старый чат
             CHAT_STATE.pop(next(iter(CHAT_STATE)), None)
-        st = CHAT_STATE[key] = {"hits": [], "groups": [], "query": "", "scope": None}
+        saved = SAVED.get(str(key)) or {}
+        st = CHAT_STATE[key] = {"hits": [], "groups": [], "query": "",
+                                "sources": [str(x) for x in (saved.get("sources") or [])],
+                                "mode": saved.get("mode") or None,
+                                "project": saved.get("project") or None}
     return st
 
 
@@ -239,34 +257,523 @@ def remember(chat_id: int | None, hits: list[dict] | None, groups: list[dict] | 
     st["query"] = query
 
 
-def scope_of(chat_id: int | None) -> dict | None:
-    return chat_state(chat_id).get("scope")
+def sources_of(chat_id: int | None) -> list[str]:
+    """Выбранные источники этого чата (пусто — вся база)."""
+    return list(chat_state(chat_id).get("sources") or [])
 
 
-def scope_params(chat_id: int | None) -> dict:
-    return scopes.params(scope_of(chat_id))
+SOURCE_CACHE: dict = {"ts": 0.0, "items": []}
 
 
-def scope_html(chat_id: int | None, arg: str) -> str:
-    """`/scope` — список срезов, `/scope переписка` — установить, `/scope всё` — снять."""
+def source_catalog() -> list[dict]:
+    """Источники корпуса с числом фрагментов, по убыванию объёма (кеш 2 мин).
+
+    «Источник» здесь — то, что лежит в `chunks.source`: папка/документ проекта,
+    `email`, `chat`, `confluence:<SPACE>`. Именно по нему и фильтрует /scope.
+    """
+    now = time.time()
+    if SOURCE_CACHE["items"] and now - SOURCE_CACHE["ts"] < 600:
+        return SOURCE_CACHE["items"]
+    con = store.connect()
+    try:
+        # count по индексу, имя файла — коррелированным подзапросом на группу:
+        # json_extract по всем 66k строкам занимал 4.7 с, так — 0.1 с
+        rows = con.execute(
+            "select source, count(*) as n, "
+            "(select json_extract(meta_json, '$.file') from chunks x "
+            " where x.source = chunks.source limit 1) as file, "
+            "(select doc_title from chunks x "
+            " where x.source = chunks.source and doc_title <> '' limit 1) as title "
+            "from chunks group by source order by n desc").fetchall()
+    finally:
+        con.close()
+    items = [{"key": str(r[0]), "n": int(r[1]),
+              "file": str(r[2] or ""), "title": str(r[3] or "")} for r in rows]
+    SOURCE_CACHE["items"], SOURCE_CACHE["ts"] = items, now
+    return items
+
+
+def _source_name(item: dict) -> str:
+    """Читаемое имя источника: имя файла без пути и расширения, иначе заголовок."""
+    raw = (item.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not raw:
+        raw = item.get("title") or ""
+    return re.sub(r"\.(pdf|docx?|xlsx?|pptx?|txt|md|html?)$", "", raw, flags=re.I).strip()
+
+
+def sources_label(keys: list[str], lang: str | None = None) -> str:
+    """Строка фильтра: «все источники» или перечисление выбранных кодов."""
+    lang = lang or help_language()
+    st = STRINGS[lang]
+    if not keys:
+        return st["src_all"]
+    shown = ", ".join(keys[:6])
+    if len(keys) > 6:
+        shown += f" +{len(keys) - 6}"
+    return shown
+
+
+def source_params(chat_id: int | None) -> dict:
+    keys = sources_of(chat_id)
+    return {"source": list(keys)} if keys else {}
+
+
+# ── проекты базы: выбор для чата и права адресата ────────────────────────────
+# В профиле проектов может быть несколько (project.projects): метка лежит в
+# meta_json каждого фрагмента, поэтому поиск сужается до одного проекта.
+# Выбор запоминается за чатом и переживает перезапуск (kb/data/bot_state.json);
+# права — в kb/bot_allow.json:
+#   {"users": [123], "groups": [-100...],
+#    "access": {"u:123": {"projects": ["Evaluation"], "default": "Evaluation"}}}
+# Ключ "u:<user_id>" — личная переписка, "g:<chat_id>" — группа.
+STATE_FILE = config.KB_DIR / "bot_state.json"
+PROJECT_RESET = ("всё", "все", "вся база", "оба", "сброс", "снять", "любой", "off", "0",
+                 "all", "any", "clear", "reset", "everywhere")
+
+
+def _read_state() -> dict:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+SAVED: dict = _read_state()      # chat_id (строкой) -> {"project": ..., "scope": ...}
+
+
+def save_chat_state(chat_id: int | None) -> None:
+    key = str(chat_id if chat_id is not None else 0)
     st = chat_state(chat_id)
+    rec: dict = {}
+    if st.get("project"):
+        rec["project"] = st["project"]
+    if st.get("sources"):
+        rec["sources"] = list(st["sources"])
+    if st.get("mode"):
+        rec["mode"] = st["mode"]
+    if rec:
+        SAVED[key] = rec
+    else:
+        SAVED.pop(key, None)
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(SAVED, ensure_ascii=False, indent=1),
+                              encoding="utf-8")
+    except Exception as e:          # состояние — удобство, а не условие работы
+        print("состояние бота:", type(e).__name__, e, flush=True)
+
+
+def projects() -> list[dict]:
+    """Проекты из профиля (`project.projects`), в порядке объявления."""
+    items = project_config.get("project.projects") or []
+    out: list[dict] = []
+    for item in (items if isinstance(items, list) else []):
+        if isinstance(item, dict) and item.get("key"):
+            out.append({"key": str(item["key"]),
+                        "name": str(item.get("name") or item["key"]),
+                        "name_en": str(item.get("name_en") or "")})
+    return out
+
+
+def project_title(key: str | None, lang: str | None = None) -> str:
+    """Название проекта на языке справки; без перевода — русское."""
+    lang = lang or help_language()
+    if not key:
+        return "all projects" if lang != "ru" else "вся база (все проекты)"
+    for p in projects():
+        if p["key"] == key:
+            # при не-русском языке название всегда латиницей: перевод из профиля,
+            # а если его нет — сам ключ, но не русский текст
+            if lang == "ru":
+                return p["name"]
+            return p["name_en"] or p["key"]
+    return key
+
+
+def access_for(allow: dict | None, chat_id: int | None, user_id: int | None) -> dict:
+    """Запись прав для адресата: группе — по g:<chat_id>, в личке — по u:<user_id>."""
+    access = (allow or {}).get("access")
+    if not isinstance(access, dict):
+        return {}
+    tokens = []
+    if chat_id is not None and chat_id < 0:
+        tokens.append(f"g:{chat_id}")
+    if user_id is not None:
+        tokens.append(f"u:{user_id}")
+    for token in tokens:
+        rec = access.get(token)
+        if isinstance(rec, dict):
+            return rec
+    return {}
+
+
+def allowed_projects(allow: dict | None, chat_id: int | None,
+                     user_id: int | None) -> list[str] | None:
+    """None — ограничений нет (все проекты); [] — не разрешён ни один."""
+    if is_owner(allow, user_id):
+        return None                      # владельцу базы проекты не урезаются
+    rec = access_for(allow, chat_id, user_id)
+    if "projects" not in rec:
+        return None
+    raw = rec.get("projects")
+    if isinstance(raw, str):
+        raw = [raw]
+    return [str(x).strip() for x in (raw or []) if str(x).strip()]
+
+
+def is_owner(allow: dict | None, user_id: int | None) -> bool:
+    """Владелец базы — отдельный список `owners`: ему доступны /stats, /usage и все проекты.
+
+    Список обязательный: без него владельцев нет, и /stats не откроется никому —
+    иначе любой, кому бот просто разрешён, увидел бы расход и служебные команды.
+    """
+    if not isinstance(allow, dict) or user_id is None:
+        return False
+    return user_id in (allow.get("owners") or [])
+
+
+def project_of(chat_id: int | None) -> str | None:
+    return chat_state(chat_id).get("project")
+
+
+def search_params(chat_id: int | None = None, allow: dict | None = None,
+                  user_id: int | None = None) -> dict:
+    """Параметры поиска: фильтр по источникам + проект. Права перекрывают проект."""
+    params = dict(source_params(chat_id))
+    allowed = allowed_projects(allow, chat_id, user_id)
+    chosen = project_of(chat_id)
+    if allowed is None:
+        if chosen:
+            params["project"] = chosen
+        return params
+    if chosen and chosen in allowed:
+        keys = [chosen]
+    else:
+        keys = list(allowed)
+    if not keys:
+        # ни один проект не разрешён: фильтр, который заведомо ничего не найдёт
+        params["project"] = "__доступа_нет__"
+    else:
+        params["project"] = keys[0] if len(keys) == 1 else keys
+    return params
+
+
+def project_html(chat_id: int | None, arg: str, allow: dict | None = None,
+                 user_id: int | None = None) -> str:
+    """`/project` — что выбрано; `/project Design` — переключить; `/project всё` — снять.
+
+    Тексты и названия проектов — на языке справки (`name` / `name_en` в профиле).
+    """
+    st = strings()
+    lang = help_language()
+    items = projects()
+    if not items:
+        return esc(st["proj_none_defined"])
+    allowed = allowed_projects(allow, chat_id, user_id)
+    visible = [p for p in items if allowed is None or p["key"] in allowed]
+    state = chat_state(chat_id)
     arg = (arg or "").strip()
     if not arg:
-        return trim("<b>Срез поиска</b>\n"
-                    f"сейчас: {esc(scopes.label(st.get('scope')))}\n\n"
-                    "<b>Доступные срезы</b>\n" + esc(scopes.listing()) +
-                    "\n\n/scope чтз · /scope переписка · /scope почта-отправленные\n"
-                    "/scope мастер · /scope пми · /scope всё")
-    scope, err = scopes.resolve(arg)
-    if err:
-        return esc(f"{err}. Доступно: {', '.join(scopes.keys())} — /scope покажет подписи")
-    st["scope"] = scope
-    # выдача под прежним срезом к новому не относится: /c N показал бы чужой фрагмент
-    remember(chat_id, [], [], "")
-    if scope:
-        return esc(f"срез: {scopes.label(scope)} — искать буду только здесь\n"
-                   f"снять: /scope всё")
-    return esc("срез снят: ищу по всей базе")
+        cur = state.get("project")
+        note = ""
+        if allowed is not None and cur and cur not in allowed:
+            # проект выдали раньше, а права с тех пор сузили: выбор недействителен
+            note = "\n" + st["proj_stale"].format(name=project_title(cur, lang))
+            state["project"] = cur = None
+            save_chat_state(chat_id)
+        lines = [f"<b>{esc(st['proj_title'])}</b>",
+                 f"{esc(st['proj_current'])}: {esc(project_title(cur, lang))}"
+                 + (esc(note) if note else "")]
+        if not visible:
+            lines.append("\n" + esc(st["proj_no_access"].format(contact=admin_contact())))
+            return trim("\n".join(lines))
+        lines.append(f"\n<b>{esc(st['proj_available'])}</b>")
+        for p in visible:
+            mark = " •" if p["key"] == cur else ""
+            title = project_title(p["key"], lang)
+            label = (p["key"] if scopes.norm(title) == scopes.norm(p["key"])
+                     else f"{p['key']} — {title}")
+            lines.append(f"  {esc(label)}{mark}")
+        lines.append("\n" + esc(st["proj_hint"].format(code=visible[0]["key"]))
+                     + "\n" + esc(st["proj_remember"]))
+        return trim("\n".join(lines))
+    if scopes.norm(arg) in {scopes.norm(w) for w in PROJECT_RESET}:
+        if not state.get("project"):
+            if allowed:
+                return esc(st["proj_none_allowed"].format(
+                    list=", ".join(project_title(k, lang) for k in allowed)))
+            return esc(st["proj_already_none"])
+        state["project"] = None
+        remember(chat_id, [], [], "")
+        save_chat_state(chat_id)
+        if allowed is not None and allowed:
+            # ограничение доступа остаётся: «всё» — это все разрешённые проекты
+            return esc(st["proj_cleared_limited"].format(
+                list=", ".join(project_title(k, lang) for k in allowed)))
+        return esc(st["proj_cleared"])
+    want = scopes.norm(arg)
+    found = None
+    for p in items:
+        names = {scopes.norm(p["key"]), scopes.norm(p["name"]), scopes.norm(p["name_en"])}
+        if want in names:
+            found = p
+            break
+    if found is None:                      # неполное имя: «оценк» → Оценка / Evaluation
+        for p in items:
+            names = [scopes.norm(p["key"]), scopes.norm(p["name"]), scopes.norm(p["name_en"])]
+            if want and any(want in n for n in names if n):
+                found = p
+                break
+    if found is None:
+        return esc(st["proj_unknown"].format(
+            arg=arg, list=", ".join(f"{p['key']} ({project_title(p['key'], lang)})"
+                                    for p in visible))
+                   + "\n" + st["proj_current_hint"])
+    if allowed is not None and found["key"] not in allowed:
+        return esc(st["proj_denied"].format(
+            name=project_title(found["key"], lang),
+            list=", ".join(p["key"] for p in visible)))
+    state["project"] = found["key"]
+    remember(chat_id, [], [], "")          # выдача под прежним проектом к новому не относится
+    save_chat_state(chat_id)
+    return esc(st["proj_set"].format(name=project_title(found["key"], lang))
+               + "\n" + st["proj_clear_hint"])
+
+
+# ── язык ответа и цитат ─────────────────────────────────────────────────────
+# Меняется в project.yaml (`llm.answer_language`, `llm.citations_language`), поэтому
+# действует и в CLI, и в веб-панели, и в боте. После смены пересобирается /help и меню.
+LANG_LABELS_EN = {"ru": "Russian", "en": "English", "zh": "Chinese",
+                  "auto": "as in the question"}
+
+
+def _lang_label(code: str) -> str:
+    """Название языка на языке справки."""
+    if help_language() != "ru":
+        return LANG_LABELS_EN.get(code) or code
+    return str(config.languages().get(code) or code)
+
+
+def _lang_list() -> str:
+    return ", ".join(f"{code} — {_lang_label(code)}" for code in config.languages())
+
+
+def _resolve_lang(arg: str) -> str | None:
+    """Код языка по коду, названию («английский») или его части."""
+    want = scopes.norm(arg)
+    if not want:
+        return None
+    langs = config.languages()
+    for code in langs:
+        names = {scopes.norm(code), scopes.norm(str(langs[code])),
+                 scopes.norm(LANG_LABELS_EN.get(code, ""))}
+        if want in names:
+            return code
+    for code in langs:
+        names = [scopes.norm(code), scopes.norm(str(langs[code])),
+                 scopes.norm(LANG_LABELS_EN.get(code, ""))]
+        if any(len(n) > 2 and want in n for n in names):
+            return code
+    return None
+
+
+def _resolve_citations(arg: str) -> str | None:
+    """Режим цитат: `original`, `synth` или код языка."""
+    want = scopes.norm(arg)
+    if want in ("оригинал", "original", "как есть", "off", "нет", "не переводить"):
+        return "original"
+    if want in ("как ответ", "как в ответе", "synth", "same", "авто", "auto",
+                "язык ответа", "answer"):
+        return "synth"
+    return _resolve_lang(arg)
+
+
+def _language_report() -> str:
+    st = strings()
+    lang = config.synth_language()
+    cit = config.citations_language()
+    if cit == "synth":
+        cit_text = st["lang_synth"]
+        if lang != "auto":
+            cit_text += f" ({_lang_label(lang)})"
+    elif cit == "original":
+        cit_text = st["lang_original"]
+    else:
+        cit_text = f"{_lang_label(cit)} ({cit})"
+    return "\n".join([
+        f"<b>{esc(st['lang_title'])}</b>",
+        f"{esc(st['lang_answer'])}: {esc(_lang_label(lang))} ({esc(lang)})",
+        f"{esc(st['lang_citations'])}: {esc(cit_text)}",
+        "",
+        esc(st["lang_hint"]),
+        f"{esc(st['lang_available'])}: {esc(_lang_list())}",
+    ])
+
+
+def language_html(arg: str, owner: bool) -> str:
+    """`/language` — показать; `/language en`, `/language цитаты оригинал` — сменить (владелец)."""
+    st = strings()
+    arg = (arg or "").strip()
+    if not arg:
+        return trim(_language_report())
+    if not owner:
+        return esc(st["lang_owner_only"].format(lang=_lang_label(config.synth_language())))
+    low = scopes.norm(arg)
+    if low.startswith(("цитат", "quotes", "quote", "citation")):
+        rest = arg.split(None, 1)[1].strip() if " " in arg else ""
+        if not rest:
+            return trim(_language_report() + "\n" + esc(st["lang_citations_choices"]))
+        code = _resolve_citations(rest)
+        if code is None:
+            return esc(st["lang_unknown"].format(arg=rest, list=_lang_list()))
+        config.save_synth_settings(citations_language=code)
+    else:
+        code = _resolve_lang(arg)
+        if code is None:
+            return esc(st["lang_unknown"].format(arg=arg, list=_lang_list()))
+        config.save_synth_settings(language=code)
+    # справка и меню — на новом языке, поэтому отчёт собираем уже после сохранения
+    return trim(esc(st["lang_saved"]) + "\n\n" + _language_report())
+
+
+def _codes_hint(keys: list[str], limit: int = 15) -> str:
+    """Короткий список кодов источников для подсказки: первые N + «…»."""
+    shown = ", ".join(keys[:limit])
+    return shown + (" …" if len(keys) > limit else "")
+
+
+def sources_html(chat_id: int | None, arg: str) -> str:
+    """`/scope` — фильтр по источникам: список, выбор одного/нескольких, снятие.
+
+    `/scope` — что выбрано и какие источники есть; `/scope e05_03 e03_2` — искать
+    только в них; `/scope e05` — все источники с этим префиксом; `/scope всё` — снять.
+    """
+    st = strings()
+    lang = help_language()
+    state = chat_state(chat_id)
+    catalog = source_catalog()
+    keys = [c["key"] for c in catalog]
+    cur = sources_of(chat_id)
+    arg = (arg or "").strip()
+    if not arg:
+        lines = [f"<b>{esc(st['src_title'])}</b>",
+                 f"{esc(st['src_current'])}: {esc(sources_label(cur, lang))}",
+                 "",
+                 f"{esc(st['src_available'])} ({len(catalog)})"]
+        for item in catalog:
+            mark = " •" if item["key"] in cur else ""
+            name = _source_name(item)
+            tail = f" · {esc(name[:48])}" if name else ""
+            lines.append(f"  {esc(item['key'])} · {item['n']}{tail}{mark}")
+        lines += ["", esc(st["src_hint"])]
+        return trim("\n".join(lines))
+    if scopes.norm(arg) in {scopes.norm(w) for w in scopes.RESET_WORDS}:
+        state["sources"] = []
+        remember(chat_id, [], [], "")
+        save_chat_state(chat_id)
+        return esc(st["src_cleared"])
+    chosen: list[str] = []
+    unknown: list[str] = []
+    for token in arg.split():
+        token = token.strip()
+        if not token:
+            continue
+        if token.endswith("*"):
+            found = [k for k in keys if k.startswith(token[:-1])]
+        elif token in keys:
+            found = [token]
+        else:
+            # код с опечаткой/частичный, либо часть имени файла — ищем по обоим
+            low = scopes.norm(token)
+            found = [k for k in keys if k.startswith(token)]
+            if not found:
+                found = [c["key"] for c in catalog
+                         if low and low in scopes.norm(_source_name(c))]
+        if not found:
+            unknown.append(token)
+        for key in found:
+            if key not in chosen:
+                chosen.append(key)
+    if not chosen:
+        return esc(st["src_unknown"].format(arg=arg, list=_codes_hint(keys)))
+    state["sources"] = chosen
+    remember(chat_id, [], [], "")          # прежняя выдача к новому фильтру не относится
+    save_chat_state(chat_id)
+    body = st["src_set"].format(list=sources_label(chosen, lang),
+                                n=len(chosen))
+    if unknown:
+        body += "\n" + st["src_unknown"].format(arg=", ".join(unknown),
+                                                list=_codes_hint(keys))
+    body += "\n" + st["src_clear_hint"]
+    return trim(esc(body))
+
+
+def find_html(chat_id: int | None, query: str, allow: dict | None = None,
+              user_id: int | None = None) -> str:
+    """Выдача фрагментов без синтеза: режим «поиск» и команда /find."""
+    st = strings()
+    hits = search.hybrid(query, k=6, **search_params(chat_id, allow, user_id))
+    groups = ask_mod.group_hits(hits)
+    remember(chat_id, hits, groups, query)
+    if not groups:
+        body = esc(st["find_nothing"])
+        src = sources_of(chat_id)
+        if src:
+            body += "\n" + esc(st["find_src_empty"].format(list=sources_label(src)))
+        if project_of(chat_id):
+            body += "\n" + esc(st["find_proj_empty"].format(
+                name=project_title(project_of(chat_id))))
+        return trim(body)
+    tail = "\n\n" + esc(st["find_hint"])
+    src = sources_of(chat_id)
+    if src:
+        tail += "\n" + esc(st["find_sources"].format(list=sources_label(src)))
+    if project_of(chat_id):
+        tail += "\n" + esc(st["find_project"].format(
+            name=project_title(project_of(chat_id))))
+    return trim(format_sources(groups) + tail)
+
+
+def _mode_label(code: str) -> str:
+    st = strings()
+    if code == "find":
+        return st["mode_find"]
+    if code == "research":
+        return st.get("mode_research") or "исследование"
+    return st["mode_ask"]
+
+
+def mode_html(chat_id: int | None, arg: str) -> str:
+    """`/mode` — как бот отвечает на обычный текст: синтез, фрагменты, исследование."""
+    st = strings()
+    state = chat_state(chat_id)
+    cur = state.get("mode") or "ask"
+    arg = (arg or "").strip()
+    if not arg:
+        note = ""
+        if "research" not in enabled_commands():
+            note = "\n" + esc(st.get("mode_research_off") or
+                              "режим «исследование» выключен в профиле (research.bot)")
+        return trim(f"<b>{esc(st['mode_title'])}</b>\n"
+                    f"{esc(st['mode_current'])}: {esc(_mode_label(cur))}\n\n"
+                    + esc(st["mode_hint"]) + note)
+    low = scopes.norm(arg)
+    if low in ("поиск", "найти", "фрагмент", "фрагменты", "find", "search", "только"):
+        new = "find"
+    elif low in ("синтез", "ответ", "ask", "answer", "synthesis", "синтез ответа"):
+        new = "ask"
+    elif low in ("исследование", "исследуй", "research", "ресерч", "разбор темы", "тема"):
+        if "research" not in enabled_commands():
+            return esc(st.get("mode_research_off") or
+                       "режим «исследование» выключен в профиле (research.bot)")
+        new = "research"
+    else:
+        return esc(st["mode_unknown"].format(arg=arg))
+    state["mode"] = new
+    remember(chat_id, [], [], "")          # выдача из прежнего режима к новому не относится
+    save_chat_state(chat_id)
+    return esc(st["mode_set"].format(mode=_mode_label(new)))
 
 
 def _chunk_page(blocks: list[tuple[str, str]], offset: int, cont_cmd: str) -> str:
@@ -301,18 +808,23 @@ def chunk_html(chat_id: int | None, arg: str) -> str:
     if not arg:
         hits, groups = st.get("hits") or [], st.get("groups") or []
         if not hits and not groups:
-            return esc("нечего показывать: сначала вопрос или /find, затем /c N")
-        lines = ["<b>Последняя выдача</b>"
-                 + (f" · срез: {esc(scopes.label(st.get('scope')))}" if st.get("scope") else "")]
+            return esc(strings()["chunks_empty"])
+        help_st = strings()
+        src = sources_of(chat_id)
+        scope_note = (f" · {esc(help_st['src_current'])}: {esc(sources_label(src))}"
+                      if src else "")
+        lines = [f"<b>{esc(help_st['chunks_last'])}</b>{scope_note}"]
         for i, g in enumerate(groups[:8], 1):
             ids = [x for x in (g.get("ids") or []) if x] or [(g.get("first") or {}).get("id")]
             ids = [x for x in ids if x]
             id_note = f" id {ids[0]}" if ids else ""
-            lines.append(f"S{i}{esc(id_note)} — {esc((g.get('label') or '')[:90])} — {len(ids)} фр.")
+            lines.append(f"S{i}{esc(id_note)} — {esc((g.get('label') or '')[:90])} — "
+                         f"{len(ids)} {help_st['chunks_frag']}")
         for i, h in enumerate(hits[:10], 1):
             text = (h.get("text") or "").strip()
-            lines.append(f"{i} — id {h.get('id')} — {esc(search.describe(h)[:150])} — {len(text)} симв.")
-        lines.append("\n/c N — фрагмент · /c SN — источник · /c N 2600 — продолжение")
+            lines.append(f"{i} — id {h.get('id')} — {esc(search.describe(h)[:150])} — "
+                         f"{len(text)} {help_st['chunks_chars']}")
+        lines.append("\n" + esc(help_st["chunks_hint"]))
         return trim("\n".join(lines))
 
     parts = arg.split()
@@ -376,38 +888,435 @@ def chunk_title(ch: dict, idx: int | None = None, total: int | None = None) -> s
     return ", ".join(parts)
 
 
-def _help() -> str:
-    """Справка с названием проекта из профиля."""
-    return HELP.replace("{NAME}", project_config.project_name())
+# ── язык справки и меню: тот же, что язык синтеза ───────────────────────────
+# Строки справки и описания меню живут здесь, а не в коде команд: смена языка
+# (/language en) должна менять и /help, и подписи в меню Telegram.
+# Язык без перевода (zh) показывает английский — это честнее машинного перевода.
+STRINGS: dict[str, dict] = {
+    "ru": {
+        "head": "Я — база знаний проекта {name}.",
+        "text_question": "Вопрос можно задать и без команды — просто текстом.",
+        "fr_title": "Карточка /fr показывает:",
+        "fr_points": [" • ФТ и ФР из реестра мастер-файла (лист «Реестр ФР (новый)»);",
+                      " • реализован ли ФР в ЧТЗ — со ссылкой или пометкой «ЧТЗ не заведено»;",
+                      " • обсуждения по коду: Telegram, почта, встречи, БИТ.Линк, Confluence."],
+        "examples": "Примеры:",
+        "example_items": ["/ask что решили по контролю веса",
+                          "/ask кто ответственный за АРМ кладовщика ПРД181"],
+        "footer": "Отвечаю только по собранным материалам базы. Если данных нет — "
+                  "прямо скажу и покажу, где тема упоминается ещё.",
+        "lang_title": "Язык ответа и цитат",
+        "lang_answer": "ответ",
+        "lang_citations": "цитаты",
+        "lang_synth": "как ответ",
+        "lang_original": "оригинал",
+        "lang_hint": "сменить ответ: /language en · цитаты: /language цитаты en | "
+                     "/language цитаты оригинал",
+        "lang_available": "доступно",
+        "lang_saved": "сохранено",
+        "lang_owner_only": "Менять язык может владелец базы. Сейчас ответ на: {lang}.",
+        "lang_unknown": "не знаю язык «{arg}». Доступно: {list}",
+        "lang_citations_choices": "для цитат: оригинал, как ответ или код языка",
+        "proj_title": "Проект поиска",
+        "proj_current": "сейчас",
+        "proj_available": "Доступные",
+        "proj_hint": "/project {code} — переключить · /project всё — искать по всем",
+        "proj_remember": "Выбор запоминается за этим чатом.",
+        "proj_none_defined": "В профиле не описаны проекты (project.projects в project.yaml). "
+                             "Срез источников задаётся командой /scope.",
+        "proj_no_access": "Доступ к проектам базы для этого адреса не выдан — "
+                          "напишите администратору базы{contact}.",
+        "proj_stale": "прежний выбор «{name}» этому адресату больше не выдан — "
+                      "ищу по доступным",
+        "proj_already_none": "проект уже не выбран: ищу по всей базе",
+        "proj_none_allowed": "проект не выбран: ищу по доступным — {list}",
+        "proj_cleared": "проект снят: ищу по всей базе",
+        "proj_cleared_limited": "проект снят: ищу по всем доступным проектам ({list})",
+        "proj_unknown": "не знаю проект «{arg}». Доступно: {list}",
+        "proj_denied": "проект «{name}» этому адресату не выдан. Доступно: {list}",
+        "proj_set": "проект: {name} — искать буду только по нему",
+        "proj_clear_hint": "снять: /project всё",
+        "proj_current_hint": "/project — показать текущий",
+        "base_fallback": "база знаний",
+        "src_title": "Источники",
+        "src_current": "фильтр",
+        "src_all": "все источники",
+        "src_available": "Доступные источники",
+        "src_hint": "/scope e05_03 — один источник · /scope e05 e03_2 — несколько или "
+                    "по префиксу · /scope всё — снять фильтр",
+        "src_set": "фильтр: {list} — искать буду только в этих источниках",
+        "src_cleared": "фильтр по источникам снят: ищу по всей базе",
+        "src_clear_hint": "снять: /scope всё",
+        "src_unknown": "не знаю источник «{arg}». Коды: {list}",
+        "mode_title": "Режим ответа",
+        "mode_current": "сейчас",
+        "mode_ask": "синтез ответа",
+        "mode_find": "только фрагменты",
+        "mode_research": "исследование темы",
+        "mode_hint": "сменить: /mode поиск | /mode синтез | /mode исследование — так "
+                     "отвечаю на обычный текст",
+        "mode_set": "режим: {mode} — так отвечаю на текст без команды",
+        "mode_unknown": "не знаю режим «{arg}»: /mode поиск, /mode синтез или /mode исследование",
+        "mode_research_off": "режим «исследование» выключен в профиле (research.bot или bot.disabled)",
+        "find_nothing": "ничего не найдено",
+        "find_hint": "/c N — полный текст фрагмента · /c SN — источника",
+        "find_sources": "источники: {list}",
+        "find_project": "проект: {name}",
+        "find_src_empty": "в выбранных источниках ({list}) пусто — /scope всё",
+        "find_proj_empty": "в проекте «{name}» пусто — /project всё",
+        "chunks_last": "Последняя выдача",
+        "chunks_hint": "/c N — фрагмент · /c SN — источник · /c N 2600 — продолжение",
+        "chunks_empty": "нечего показывать: сначала вопрос или /find, затем /c N",
+        "chunks_frag": "фр.",
+        "chunks_chars": "симв.",
+    },
+    "en": {
+        "head": "I am the knowledge base of the project “{name}”.",
+        "text_question": "You can also just type a question without any command.",
+        "fr_title": "The /fr card shows:",
+        "fr_points": [" • functional and business requirements from the master registry;",
+                      " • whether a requirement is implemented in the spec, with a link;",
+                      " • discussions by code: Telegram, mail, meetings, Confluence."],
+        "examples": "Examples:",
+        "example_items": ["/ask what was decided about weight control",
+                          "/ask who owns the warehouse workstation requirement"],
+        "footer": "I answer only from the collected knowledge-base materials. "
+                  "If there is no data, I will say so and show where the topic appears.",
+        "lang_title": "Answer and citation language",
+        "lang_answer": "answer",
+        "lang_citations": "citations",
+        "lang_synth": "same as answer",
+        "lang_original": "original",
+        "lang_hint": "change answer: /language ru · citations: /language citations ru | "
+                     "/language citations original",
+        "lang_available": "available",
+        "lang_saved": "saved",
+        "lang_owner_only": "Only the base owner can change the language. "
+                           "Answer language now: {lang}.",
+        "lang_unknown": "unknown language «{arg}». Available: {list}",
+        "lang_citations_choices": "for citations: original, same as answer, or a language code",
+        "proj_title": "Search project",
+        "proj_current": "current",
+        "proj_available": "Available",
+        "proj_hint": "/project {code} — switch · /project all — search everywhere",
+        "proj_remember": "The choice is remembered for this chat.",
+        "proj_none_defined": "No projects are described in the profile "
+                             "(project.projects in project.yaml). "
+                             "Source scope is set with /scope.",
+        "proj_no_access": "No project access for this address — "
+                          "contact the knowledge-base administrator{contact}.",
+        "proj_stale": "previous choice “{name}” is no longer allowed here — "
+                      "searching available projects",
+        "proj_already_none": "no project selected: searching the whole base",
+        "proj_none_allowed": "no project selected: searching available — {list}",
+        "proj_cleared": "project cleared: searching the whole base",
+        "proj_cleared_limited": "project cleared: searching all available projects ({list})",
+        "proj_unknown": "unknown project “{arg}”. Available: {list}",
+        "proj_denied": "project “{name}” is not allowed for this address. Available: {list}",
+        "proj_set": "project: {name} — searching this project only",
+        "proj_clear_hint": "clear: /project all",
+        "proj_current_hint": "/project — show current",
+        "base_fallback": "knowledge base",
+        "src_title": "Sources",
+        "src_current": "filter",
+        "src_all": "all sources",
+        "src_available": "Available sources",
+        "src_hint": "/scope e05_03 — one source · /scope e05 e03_2 — several or by prefix "
+                    "· /scope all — clear the filter",
+        "src_set": "filter: {list} — searching these sources only",
+        "src_cleared": "source filter cleared: searching the whole base",
+        "src_clear_hint": "clear: /scope all",
+        "src_unknown": "unknown source “{arg}”. Codes: {list}",
+        "mode_title": "Answer mode",
+        "mode_current": "current",
+        "mode_ask": "answer synthesis",
+        "mode_find": "fragments only",
+        "mode_research": "topic research",
+        "mode_hint": "switch: /mode find | /mode ask | /mode research — replies to plain text",
+        "mode_set": "mode: {mode} — replies to text without a command",
+        "mode_unknown": "unknown mode “{arg}”: /mode find, /mode ask or /mode research",
+        "mode_research_off": "research mode is disabled in the profile (research.bot or bot.disabled)",
+        "find_nothing": "nothing found",
+        "find_hint": "/c N — full fragment · /c SN — source",
+        "find_sources": "sources: {list}",
+        "find_project": "project: {name}",
+        "find_src_empty": "nothing in the selected sources ({list}) — /scope all",
+        "find_proj_empty": "nothing in project “{name}” — /project all",
+        "chunks_last": "Last result",
+        "chunks_hint": "/c N — fragment · /c SN — source · /c N 2600 — continuation",
+        "chunks_empty": "nothing to show: ask a question or use /find first, then /c N",
+        "chunks_frag": "frag.",
+        "chunks_chars": "chars",
+    },
+}
 
 
-HELP = """Я — база знаний проекта {NAME}.
+def help_language() -> str:
+    """Язык справки и меню: язык синтеза, а без перевода — английский."""
+    code = (config.synth_language() or "ru").strip().lower()
+    return code if code in STRINGS else "en"
 
-/ask <вопрос> — ответ по материалам проекта с источниками
-/find <слова> — только фрагменты, без синтеза ответа
-/scope — срез поиска: чтз, мастер, переписка, почта-отправленные, встречи, пми…
-/c <номер> — полный текст фрагмента из последней выдачи (/c S1 — всех фрагментов источника)
-/fr <код> — карточка требования: ФТ, ФР, ЧТЗ и обсуждения, напр. /fr ЗКП37
-/tasks — открытые поручения
-/digest — сводка за неделю
-/stats — покрытие базы (только владельцу)
 
-Команды понимаются и по-русски: /ФР, /найти, /спросить, /задачи, /сводка, /помощь.
-Если в вопросе есть код ФР/ФТ/ЧТЗ — карточку «ФТ → ФР → ЧТЗ → обсуждения» пришлю автоматически.
+def strings() -> dict:
+    return STRINGS[help_language()]
 
-Карточка /fr показывает:
- • ФТ и ФР из реестра мастер-файла (лист «Реестр ФР (новый)»);
- • реализован ли ФР в ЧТЗ — со ссылкой или пометкой «ЧТЗ не заведено»;
- • обсуждения по коду: Telegram, почта, встречи, БИТ.Линк, Confluence.
 
-Примеры:
-/ask что решили по контролю веса
-/ask кто ответственный за АРМ кладовщика ПРД181
-/fr СЕБ18
-/фр ПРД43
+def admin_contact() -> str:
+    """Контакт администратора базы для отказа в доступе — `bot.admin_email`.
 
-Отвечаю только по собранным материалам: ЧТЗ, отчёты моделирования, Excel, чаты, почта, встречи.
-Если данных нет — прямо скажу и покажу, где тема упоминается ещё."""
+    Возвращает « (адрес)» или пустую строку: сообщение остаётся осмысленным,
+    даже если адрес в профиле не заполнен.
+    """
+    email = str(project_config.get("bot.admin_email") or "").strip()
+    return f" ({email})" if email else ""
+
+
+# ── реестр команд: единственное место, где описано, что бот умеет ───────────
+# key        — ключ для project.yaml → bot.commands / bot.disabled;
+# names      — как команду можно набрать (русские синонимы сведены aliases.py);
+# line/line_en — строка в /help и /start на языке синтеза;
+# menu/menu_en — (команда, описание) для меню Telegram; None — не в меню;
+# owner_only — служебная команда: в меню владельца есть, в общем меню нет.
+# Новая команда добавляется здесь и попадает в справку и меню сама.
+COMMANDS: list[dict] = [
+    {"key": "start", "names": ("start",),
+     "menu": ("start", "Начать: что умеет бот"),
+     "menu_en": ("start", "Start over: what the bot can do"),
+     "line": "/start — начать заново: эта же справка",
+     "line_en": "/start — start over: same help"},
+    {"key": "help", "names": ("help",),
+     "menu": ("help", "Все команды бота"),
+     "menu_en": ("help", "All bot commands"),
+     "line": "/help — эта справка",
+     "line_en": "/help — this help"},
+    {"key": "ask", "names": ("ask",),
+     "menu": ("ask", "Ответ по базе с цитатами и страницами"),
+     "menu_en": ("ask", "Answer from the base with citations"),
+     "line": "/ask <вопрос> — ответ по материалам проекта с источниками",
+     "line_en": "/ask <question> — answer from the project materials with sources"},
+    {"key": "research", "names": ("research",),
+     "menu": ("research", "Исследование: план, поиск по аспектам, ответ"),
+     "menu_en": ("research", "Research: plan, multi-aspect search, answer"),
+     "line": "/research <вопрос> — исследование темы: план из нескольких запросов, "
+             "ответ по разделам и что в базе не нашлось",
+     "line_en": "/research <question> — research a topic: a multi-query plan, "
+                "a sectioned answer and what the base lacks"},
+    {"key": "find", "names": ("find",),
+     "menu": ("find", "Найденные фрагменты без синтеза ответа"),
+     "menu_en": ("find", "Matching fragments, no synthesis"),
+     "line": "/find <слова> — только фрагменты, без синтеза ответа",
+     "line_en": "/find <words> — fragments only, no synthesized answer"},
+    {"key": "mode", "names": ("mode",),
+     "menu": ("mode", "Режим ответа: синтез, фрагменты или исследование"),
+     "menu_en": ("mode", "Answer mode: synthesis, fragments or research"),
+     "line": "/mode — режим ответа на текст: /mode поиск | /mode синтез | /mode исследование",
+     "line_en": "/mode — reply mode for plain text: /mode find | /mode ask | /mode research"},
+    {"key": "project", "names": ("project",),
+     "menu": ("project", "Проект базы: выбрать или снять"),
+     "menu_en": ("project", "Knowledge-base project: select or clear"),
+     "line": "/project — проект базы: /project Design, /project всё (доступные — по правам)",
+     "line_en": "/project — base project: /project Design, /project all (permissions apply)"},
+    {"key": "scope", "names": ("scope",),
+     "menu": ("scope", "Фильтр по источникам: выбрать или снять"),
+     "menu_en": ("scope", "Filter by source: select or clear"),
+     "line": "/scope — фильтр по источникам: список, /scope e05_03, /scope всё",
+     "line_en": "/scope — filter by source: list, /scope e05_03, /scope all"},
+    {"key": "c", "names": ("c", "chunk"),
+     "menu": ("c", "Полный текст фрагмента из выдачи"),
+     "menu_en": ("c", "Full text of a found fragment"),
+     "line": "/c <номер> — полный текст фрагмента из последней выдачи "
+             "(/c S1 — всех фрагментов источника)",
+     "line_en": "/c <number> — full text of a fragment from the last result "
+                "(/c S1 — all fragments of a source)"},
+    {"key": "fr", "names": ("fr",),
+     "menu": ("fr", "Карточка требования по коду"),
+     "menu_en": ("fr", "Requirement card by code"),
+     "line": "/fr <код> — карточка требования: ФТ, ФР, ЧТЗ и обсуждения, напр. /fr ЗКП37",
+     "line_en": "/fr <code> — requirement card: spec, requirement and discussions, e.g. /fr ZKP37"},
+    {"key": "where", "names": ("where", "attr"),
+     "menu": ("where", "Где элемент в интерфейсе (по коду)"),
+     "menu_en": ("where", "Where an element lives in the UI"),
+     "line": "/where <код> — где элемент в интерфейсе: раздел, путь в меню",
+     "line_en": "/where <code> — where an element lives in the UI: section, menu path"},
+    {"key": "obj", "names": ("obj",),
+     "menu": ("obj", "Объекты, затронутые доработкой"),
+     "menu_en": ("obj", "Objects affected by a change"),
+     "line": "/obj <код> — объекты, затронутые доработкой (по коду ФР)",
+     "line_en": "/obj <code> — objects affected by a change (by requirement code)"},
+    {"key": "tasks", "names": ("tasks",),
+     "menu": ("tasks", "Открытые поручения"),
+     "menu_en": ("tasks", "Open action items"),
+     "line": "/tasks — открытые поручения",
+     "line_en": "/tasks — open action items"},
+    {"key": "digest", "names": ("digest",),
+     "menu": ("digest", "Сводка за неделю"),
+     "menu_en": ("digest", "Weekly digest"),
+     "line": "/digest — сводка за неделю",
+     "line_en": "/digest — weekly digest"},
+    {"key": "language", "names": ("language", "lang"),
+     "menu": ("language", "Язык ответа и цитат"),
+     "menu_en": ("language", "Answer and citation language"),
+     "line": "/language — язык ответа и цитат: /language en, /language цитаты en",
+     "line_en": "/language — answer and citation language: /language en, "
+                "/language citations en"},
+    {"key": "stats", "names": ("stats",), "owner_only": True,
+     "menu": ("stats", "Покрытие базы (только владельцу)"),
+     "menu_en": ("stats", "Base coverage (owner only)"),
+     "line": "/stats — покрытие базы (только владельцу)",
+     "line_en": "/stats — knowledge-base coverage (owner only)"},
+    {"key": "usage", "names": ("usage",), "owner_only": True,
+     "menu": ("usage", "Расход на ИИ (только владельцу)"),
+     "menu_en": ("usage", "AI spend by user (owner only)"),
+     "line": "/usage [дней] — расход на ИИ по авторам (только владельцу)",
+     "line_en": "/usage [days] — AI spend by user (owner only)"},
+    {"key": "id", "names": ("id",),
+     "menu": ("id", "Мой user_id для настройки доступа"),
+     "menu_en": ("id", "My user_id for access setup"),
+     "line": "/id — ваш user_id и chat_id (для настройки доступа)",
+     "line_en": "/id — your user_id and chat_id (for access setup)"},
+]
+
+
+def enabled_commands() -> set[str]:
+    """Состав команд из профиля: `bot.commands` (белый список) и `bot.disabled`.
+
+    Ни одного из ключей нет — включены все команды: база, которой нечего скрывать,
+    не должна описывать список вручную.
+    """
+    known = {c["key"] for c in COMMANDS}
+    raw = project_config.get("bot.commands")
+    disabled = project_config.get("bot.disabled") or []
+    keys = known
+    if isinstance(raw, (list, tuple)) and raw:
+        keys = {str(x).strip() for x in raw} & known
+    keys = keys - {str(x).strip() for x in disabled if str(x).strip()}
+    # отдельный выключатель именно для бота: /research — платная команда (2–3
+    # вызова модели), в группе её включают осознанно, независимо от bot.commands
+    if not research_mod.bot_enabled():
+        keys.discard("research")
+    return keys
+
+
+def command_by_name(name: str) -> dict | None:
+    name = (name or "").strip().lower().lstrip("/")
+    if "@" in name:                      # «/ask@my_bot» в группе
+        name = name.split("@", 1)[0]
+    for cmd in COMMANDS:
+        if name in cmd["names"]:
+            return cmd
+    return None
+
+
+def requested_command(text: str) -> str | None:
+    """Ключ команды, если сообщение начинается с /команда, иначе None."""
+    m = re.match(r"^/([A-Za-zА-Яа-яЁё_]+)", (text or "").strip())
+    if not m:
+        return None
+    cmd = command_by_name(m.group(1))
+    return cmd["key"] if cmd else None
+
+
+def menu_commands(enabled: set[str], owner: bool = False,
+                  lang: str | None = None) -> list[dict]:
+    """Команды для меню Telegram в порядке реестра, подписи — на языке справки."""
+    lang = lang or help_language()
+    out = []
+    for cmd in COMMANDS:
+        if cmd["key"] not in enabled:
+            continue
+        menu = cmd.get("menu") if lang == "ru" else (cmd.get("menu_en") or cmd.get("menu"))
+        if not menu:
+            continue
+        if cmd.get("owner_only") and not owner:
+            continue
+        out.append({"command": menu[0], "description": menu[1]})
+    return out
+
+
+def sync_menu(tok: str, allow: dict) -> None:
+    """Меню у кнопки «/»: общее — всем, расширенное — владельцам.
+
+    Telegram сам не скрывает команды по правам, поэтому служебные показываем
+    только в личном меню владельца (scope=chat). Ошибка меню не мешает работе бота.
+    Язык описаний — язык синтеза: после /language меню пересобирается.
+    """
+    enabled = enabled_commands()
+    common = menu_commands(enabled)
+    res = api(tok, "setMyCommands", commands=common)
+    if res.get("ok"):
+        print(f"меню обновлено: команд {len(common)}, язык {help_language()}", flush=True)
+    else:
+        print(f"меню не обновилось: {res.get('description')}", flush=True)
+    full = menu_commands(enabled, owner=True)
+    if len(full) == len(common):
+        return
+    for owner in (allow.get("owners") or []):
+        r = api(tok, "setMyCommands", commands=full,
+                scope={"type": "chat", "chat_id": owner})
+        if not r.get("ok"):
+            print(f"меню владельца {owner}: {r.get('description')}", flush=True)
+
+
+def command_aliases(cmd: dict, latin_only: bool = False) -> list[str]:
+    """Дополнительные написания команды: латинские из `names` + русские из aliases.py.
+
+    Один источник — ALIASES: если добавить синоним там, он сразу появится в /help,
+    а не разойдётся между справкой и реальным разбором ввода. В английской справке
+    русские синонимы не показываем (`latin_only`).
+    """
+    main = cmd["names"][0]
+    out: list[str] = [name for name in cmd["names"][1:] if name != main]
+    for alias, target in ALIASES.items():
+        if target == f"/{main}" and alias not in out and alias != main:
+            if latin_only and not re.fullmatch(r"[A-Za-z0-9_]+", alias):
+                continue
+            out.append(alias)
+    return out
+
+
+def _help_line(cmd: dict, lang: str = "ru") -> str | None:
+    """Строка справки с алиасами: «/ask <вопрос>, /спросить, /вопрос — текст»."""
+    line = cmd.get("line") if lang == "ru" else (cmd.get("line_en") or cmd.get("line"))
+    if not line and cmd.get("menu"):
+        menu = cmd.get("menu") if lang == "ru" else (cmd.get("menu_en") or cmd["menu"])
+        line = f"/{menu[0]} — {menu[1]}"
+    if not line:
+        return None
+    extra = command_aliases(cmd, latin_only=(lang != "ru"))
+    if not extra:
+        return line
+    if " — " in line:
+        usage, desc = line.split(" — ", 1)
+        return ", ".join([usage] + [f"/{a}" for a in extra]) + " — " + desc
+    return line + " (" + ", ".join(f"/{a}" for a in extra) + ")"
+
+
+def _help(owner: bool = False) -> str:
+    """Полный список команд этого адресата — на языке синтеза (см. help_language)."""
+    lang = help_language()
+    st = STRINGS[lang]
+    enabled = enabled_commands()
+    name = project_config.project_name()
+    if lang != "ru":
+        # название базы тоже всегда английское: перевод профиля, иначе нейтральное
+        name = project_config.get("project.name_en") or st["base_fallback"]
+    lines = [st["head"].format(name=name), ""]
+    for cmd in COMMANDS:
+        if cmd["key"] not in enabled:
+            continue
+        if cmd.get("owner_only") and not owner:
+            continue
+        line = _help_line(cmd, lang)
+        if line:
+            lines.append(line)
+    if "ask" in enabled:
+        lines += ["", st["text_question"]]
+    if "fr" in enabled:
+        lines += ["", st["fr_title"]] + list(st["fr_points"])
+    if "ask" in enabled:
+        lines += ["", st["examples"]] + list(st["example_items"])
+    lines += ["", st["footer"]]
+    return "\n".join(lines)
 
 
 def typing_loop(tok: str, chat_id: int, stop: threading.Event) -> None:
@@ -435,9 +1344,56 @@ def mentioned_indices(groups: list[dict], answer: str) -> set[int]:
     return used
 
 
-def answer_html(result: dict) -> str:
-    blocks = [esc(result["answer"].strip())]
+def research_html(question: str, chat_id: int | None = None, allow: dict | None = None,
+                  user_id: int | None = None) -> str:
+    """`/research` — исследование темы: план, поиск по аспектам, ответ по разделам.
+
+    Отличие от `/ask` в том, что вопрос разбирается на аспекты и по каждому идёт
+    отдельный поиск. План и покрытие показываем явно: иначе ответ выглядит как
+    обычный, только длиннее, и непонятно, почему часть темы не раскрыта.
+    """
+    params = search_params(chat_id, allow, user_id)
+    try:
+        result = research_mod.run(
+            question, k=6, lang=config.synth_language(),
+            synth_hint="Ответ дай компактно: до 20 строк, разделы — по аспектам плана.",
+            **params)
+    except Exception as exc:                       # noqa: BLE001 — сеть/ключ/режим выключен
+        return esc(f"исследование не удалось: {type(exc).__name__}: {exc}")
+    remember(chat_id, result.get("hits"), result.get("groups"), question)
+
+    blocks = ["<b>Исследование</b>"]
+    subs = (result.get("plan") or {}).get("subqueries") or []
+    if subs:
+        blocks.append(esc(f"план: {len(subs)} аспект.") + "\n" + "\n".join(
+            f"{i}. {esc(s.get('aspect') or 'аспект')} — «{esc(s.get('q') or '')}»"
+            for i, s in enumerate(subs, 1)))
+    coverage = result.get("coverage") or []
+    if coverage:
+        if result.get("partial"):
+            blocks.append(esc(research_mod.format_coverage(
+                coverage, result.get("aspects_ok"), result.get("aspects_total"))))
+        else:
+            blocks.append(esc(f"покрытие: все {len(coverage)} аспектов — материалы есть"))
+    if result.get("answer"):
+        groups = result.get("groups") or []
+        blocks.append(ref_links.linkify_answer(esc(result["answer"]), groups, html=True))
     groups = result.get("groups") or []
+    if groups and result.get("found", True):
+        blocks.append(format_sources(groups,
+                                     mentioned_indices(groups, result.get("answer") or "")))
+    tail = metrics(result)
+    if tail:
+        blocks.append(tail)
+    return trim("\n\n".join(filter(None, blocks)))
+
+
+def answer_html(result: dict) -> str:
+    groups = result.get("groups") or []
+    # имя документа в тексте ответа — ссылка на первоисточник из книги-реестра
+    # (текст уже экранирован: подстановка идёт тегами <a>, а не разметкой)
+    text = ref_links.linkify_answer(esc(result["answer"].strip()), groups, html=True)
+    blocks = [text]
     if any((g.get("first") or {}).get("degraded") for g in groups):
         blocks.append(esc("⚠️ провайдер эмбеддингов недоступен: поиск шёл только по ключевым "
                           "словам (BM25), смысловые совпадения могли не попасть в выдачу"))
@@ -474,11 +1430,43 @@ def pick_model(text: str) -> str:
 
 
 def handle(text: str, owner: bool, chat_id: int | None = None,
-           user_id: int | None = None) -> str:
+           user_id: int | None = None, allow: dict | None = None) -> str:
     text = apply_alias(text.strip())
     low = text.lower()
+    enabled = enabled_commands()
+    cmd_key = requested_command(text)
+    # /help и /start остаются всегда: иначе выключенная команда превращает бота
+    # в молчащий ящик — пользователю негде узнать, что осталось
+    if cmd_key and cmd_key not in enabled and cmd_key not in ("start", "help"):
+        available = ", ".join(
+            "/" + c["menu"][0] for c in COMMANDS
+            if c["key"] in enabled and c.get("menu") and (owner or not c.get("owner_only")))
+        return esc(f"Команда /{cmd_key} в этой базе отключена.\nДоступно: {available}")
+    if cmd_key is None and not text.startswith("/"):
+        # свободный текст обслуживает режим чата: синтез (/ask), фрагменты (/find)
+        # или исследование (/research)
+        mode = chat_state(chat_id).get("mode") or "ask"
+        if mode == "research" and "research" not in enabled:
+            mode = "ask"                    # режим выключили в профиле — отвечаем синтезом
+        need = mode if mode in ("find", "research") else "ask"
+        if need not in enabled:
+            return esc(f"Режим «{_mode_label(need)}» в этой базе отключён — /mode.\n\n"
+                       + _help(owner))
     if low in ("/start", "/help", "start", "помощь") or low.startswith("/start "):
-        return esc(_help())
+        return esc(_help(owner))
+    if low.startswith("/id") or low.startswith("/кто"):
+        return esc(f"chat_id: {chat_id}\nuser_id: {user_id}")
+    if low == "/project" or low.startswith(("/project ", "/проект")):
+        rest = text.split(maxsplit=1)[1].strip() if " " in text else ""
+        return project_html(chat_id, rest, allow, user_id)
+    if low == "/language" or low.startswith(("/language ", "/lang")):
+        rest = text.split(maxsplit=1)[1].strip() if " " in text else ""
+        return language_html(rest, owner)
+    if low == "/mode" or low.startswith(("/mode ", "/режим")):
+        rest = text.split(maxsplit=1)[1].strip() if " " in text else ""
+        return mode_html(chat_id, rest)
+    if allowed_projects(allow, chat_id, user_id) == []:
+        return esc(strings()["proj_no_access"].format(contact=admin_contact()))
     if low.startswith("/tasks") or "поручен" in low:
         from . import tasks as tasks_mod
         try:
@@ -549,7 +1537,7 @@ def handle(text: str, owner: bool, chat_id: int | None = None,
             single = fr_card.norm_code(rest)
             codes = [single] if single else []
         if not codes:
-            return esc("Укажите код: /fr ПРД43 или /fr ТПП03\n" + _help())
+            return esc("Укажите код: /fr ПРД43 или /fr ТПП03\n" + _help(owner))
         cards = []
         for code in codes[:4]:
             try:
@@ -565,27 +1553,30 @@ def handle(text: str, owner: bool, chat_id: int | None = None,
         return trim("\n\n".join(cards))
     elif low.startswith("/find "):
         q = text.split(maxsplit=1)[1].strip()
-        hits = search.hybrid(q, k=6, **scope_params(chat_id))
-        groups = ask_mod.group_hits(hits)
-        remember(chat_id, hits, groups, q)
-        if not groups:
-            body = esc("ничего не найдено")
-            if scope_of(chat_id):
-                body += esc(f"\nв срезе «{scopes.label(scope_of(chat_id))}» пусто — /scope всё")
-            return trim(body)
-        tail = ("\n\n/c N — полный текст фрагмента · /c SN — источника"
-                + (f"\nсрез: {esc(scopes.label(scope_of(chat_id)))}" if scope_of(chat_id) else ""))
-        return trim(format_sources(groups) + tail)
+        return find_html(chat_id, q, allow, user_id)
     elif low == "/scope" or low.startswith(("/scope ", "/срез", "/фильтр", "/только")):
-        return scope_html(chat_id, text.split(maxsplit=1)[1].strip() if " " in text else "")
+        return sources_html(chat_id, text.split(maxsplit=1)[1].strip() if " " in text else "")
     elif low == "/c" or low.startswith(("/c ", "/chunk", "/текст", "/фрагмент")):
         return chunk_html(chat_id, text.split(maxsplit=1)[1].strip() if " " in text else "")
+    elif low.startswith("/research"):
+        q = text.split(maxsplit=1)[1].strip() if " " in text else ""
+        if not q:
+            return esc("Напишите вопрос: /research какие результаты оценки "
+                       "предусмотрены программой\n\n"
+                       "Режим разбирает вопрос на аспекты, ищет по каждому и "
+                       "отвечает по разделам с указанием, чего в базе нет.")
+        return research_html(q, chat_id, allow, user_id)
     elif low.startswith("/ask"):
         q = text[4:].strip() or text
     elif low.startswith("/"):
-        return esc("Не знаю такую команду.\n\n" + _help())
+        return esc("Не знаю такую команду.\n\n" + _help(owner))
     else:
         q = text
+        mode = chat_state(chat_id).get("mode") or "ask"
+        if mode == "find":
+            return find_html(chat_id, q, allow, user_id)
+        if mode == "research" and "research" in enabled:
+            return research_html(q, chat_id, allow, user_id)
     history: list[dict] = []
     if chat_id is not None and user_id is not None:
         try:
@@ -616,7 +1607,7 @@ def handle(text: str, owner: bool, chat_id: int | None = None,
     from . import dialog_context
     result = ask_mod.ask(q, k=6, history=dialog_context.filter_history(history, q),
                          model=pick_model(q), verified=verified or None,
-                         **scope_params(chat_id))
+                         **search_params(chat_id, allow, user_id))
     remember(chat_id, result.get("hits"), result.get("groups"), q)
     if chat_id is not None and user_id is not None:
         try:
@@ -808,6 +1799,9 @@ def serve() -> int:
     if not me.get("ok"):
         raise SystemExit(f"getMe: {me}")
     print(f"бот @{me['result'].get('username')} запущен", flush=True)
+    sync_menu(tok, allow)
+    # каталог источников для /scope: connect+scan ~2 с — греем заранее, не в ответе
+    threading.Thread(target=source_catalog, daemon=True).start()
     offset = 0
     while True:
         try:
@@ -844,14 +1838,17 @@ def serve() -> int:
             stop = threading.Event()
             threading.Thread(target=typing_loop, args=(tok, chat_id, stop), daemon=True).start()
             try:
-                answer = handle(clean, owner=user_id in allow.get("users", []),
-                                chat_id=chat_id, user_id=user_id)
+                answer = handle(clean, owner=is_owner(allow, user_id),
+                                chat_id=chat_id, user_id=user_id, allow=allow)
             except Exception as e:
                 answer = esc(f"Ошибка: {type(e).__name__}: {e}")
             finally:
                 stop.set()
             log_ask(user, chat, clean, request_kind(clean))
             send(tok, chat_id, answer)
+            if requested_command(clean) == "language":
+                # меню живёт на стороне Telegram: после смены языка его надо пересобрать
+                threading.Thread(target=sync_menu, args=(tok, allow), daemon=True).start()
     return 0
 
 

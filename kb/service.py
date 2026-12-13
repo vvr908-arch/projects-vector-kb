@@ -23,7 +23,7 @@ import time
 from collections import OrderedDict
 
 from . import ask as ask_mod
-from . import config, embed, links, projects, search, store
+from . import config, embed, links, projects, ref_links, research as research_mod, search, store
 
 SNIPPET_CHARS = 320
 SECTION_NONE = "__none__"   # спецзначение: фрагменты Confluence без раздела
@@ -1621,6 +1621,20 @@ def find(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
     return out
 
 
+def _groups_payload(groups: list[dict] | None) -> list[dict]:
+    """Группы фрагментов (документ = один источник) → JSON для ленты."""
+    out = []
+    for i, g in enumerate(groups or [], 1):
+        first = g.get("first") or {}
+        out.append({"n": i, "label": g.get("label") or search.describe(first),
+                    "ids": g.get("ids") or [], "url": g.get("url"),
+                    "source": first.get("source"), "chtz": first.get("chtz"),
+                    "fr": first.get("fr_codes") or "", "page": first.get("page"),
+                    "title": first.get("doc_title") or first.get("doc_id"),
+                    "texts": (g.get("texts") or [])[:2]})
+    return out
+
+
 def synthesize(raw_hits: list[dict], question: str, *, model: str | None = None,
                lang: str | None = None, translate_quotes: bool | None = None) -> dict:
     """Синтез ответа по уже найденной выдаче: номера S1…S соответствуют ленте.
@@ -1635,17 +1649,11 @@ def synthesize(raw_hits: list[dict], question: str, *, model: str | None = None,
         payload_hits = [hit_payload(con, h, question) for h in res.get("hits") or []]
     finally:
         con.close()
-    groups = []
-    for i, g in enumerate(res.get("groups") or [], 1):
-        first = g.get("first") or {}
-        groups.append({"n": i, "label": g.get("label") or search.describe(first),
-                       "ids": g.get("ids") or [], "url": g.get("url"),
-                       "source": first.get("source"), "chtz": first.get("chtz"),
-                       "fr": first.get("fr_codes") or "", "page": first.get("page"),
-                       "title": first.get("doc_title") or first.get("doc_id"),
-                       "texts": (g.get("texts") or [])[:2]})
+    groups = _groups_payload(res.get("groups"))
     usage = res.get("usage") or {}
-    return {"answer": res.get("answer") or "", "found": bool(res.get("found")),
+    # имя документа в ответе — ссылка на первоисточник из книги-реестра
+    answer = ref_links.linkify_answer(res.get("answer") or "", res.get("groups"))
+    return {"answer": answer, "found": bool(res.get("found")),
             "sources": groups, "hits": payload_hits,
             "usage": usage, "elapsed": res.get("elapsed"),
             "model": res.get("model"), "document": res.get("document"),
@@ -1692,6 +1700,83 @@ def ask(question: str, *, k: int = 6, sources=None, chtz=None, fr=None,
     out["ms"] = round((time.perf_counter() - t0) * 1000)
     out["cached"] = False
     out["search_ms"] = search.LAST_TIMINGS.get("search_ms")
+    _cache_put(_search_cache, key, out)
+    return out
+
+
+def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr=None,
+             date_from=None, date_to=None, project=None, author=None, has_att=None,
+             doc_id=None, section=None, under=None, author_role=None,
+             model: str | None = None, max_subqueries: int | None = None,
+             plan_only: bool = False, lang: str | None = None,
+             translate_quotes: bool | None = None, emit=None) -> dict:
+    """Режим «исследование»: план → поиски по аспектам → синтез по разделам.
+
+    `emit(name, payload)` получает события для SSE-потока. Фрагменты в кадре
+    `hits` — уже карточки ленты (`hit_payload`), поэтому браузер рисует их тем же
+    `fragsBlock`, что и обычный поиск.
+    """
+    params = {"q": question.strip(), "k": k, "sources": sorted(sources or []),
+              "chtz": chtz, "fr": fr, "from": date_from, "to": date_to,
+              "project": project, "author": author, "att": has_att,
+              "doc": doc_id, "section": section, "under": sorted(under or []),
+              "role": author_role, "kind": "research", "plan_only": bool(plan_only),
+              "mq": max_subqueries, "lang": lang or "", "tq": translate_quotes,
+              "model": model or ""}
+    key = "research:" + _search_key(params)
+    cached = _cache_get(_search_cache, key)
+    if cached is not None:
+        out = dict(cached)
+        out["cached"] = True
+        if emit is not None:
+            emit("plan", out.get("plan") or {})
+            emit("hits", {"hits": out.get("hits") or [],
+                          "coverage": out.get("coverage") or [],
+                          "plan": out.get("plan") or {}})
+        return out
+
+    def relay(name: str, payload: dict) -> None:
+        """События ядра → события панели: фрагменты превращаются в карточки."""
+        if emit is None:
+            return
+        if name != "merged":
+            emit(name, payload)
+            return
+        con = store.connect()
+        try:
+            hits = [hit_payload(con, h, question)
+                    for h in payload.get("hits") or []]
+        finally:
+            con.close()
+        emit("hits", {"hits": hits, "coverage": payload.get("coverage") or [],
+                      "plan": payload.get("plan") or {},
+                      "ms": round((time.perf_counter() - t0) * 1000)})
+
+    t0 = time.perf_counter()
+    raw = research_mod.run(question, k=k, source=sources, chtz=chtz, fr=fr,
+                           date_from=date_from or None, date_to=date_to or None,
+                           project=project, author=author or None,
+                           has_attachments=has_att, doc_id=doc_id or None,
+                           section=section or None, under=under,
+                           author_role=author_role, lang=lang,
+                           translate_quotes=translate_quotes, model=model,
+                           max_subqueries=max_subqueries, plan_only=plan_only,
+                           emit=relay)
+    con = store.connect()
+    try:
+        payload_hits = [hit_payload(con, h, question) for h in raw.get("hits") or []]
+    finally:
+        con.close()
+    out = {"answer": raw.get("answer") or "", "found": bool(raw.get("found")),
+           "sources": _groups_payload(raw.get("groups")), "hits": payload_hits,
+           "plan": raw.get("plan") or {}, "coverage": raw.get("coverage") or [],
+           "aspects_ok": raw.get("aspects_ok"), "aspects_total": raw.get("aspects_total"),
+           "partial": bool(raw.get("partial")), "searches": raw.get("searches") or [],
+           "plan_only": bool(plan_only),
+           "usage": raw.get("usage") or {}, "elapsed": raw.get("elapsed"),
+           "model": raw.get("model"), "lang": raw.get("lang"),
+           "translate_citations": raw.get("translate_citations"), "cached": False}
+    out["ms"] = round((time.perf_counter() - t0) * 1000)
     _cache_put(_search_cache, key, out)
     return out
 

@@ -92,13 +92,40 @@ def synth_language() -> str:
 
 
 def translate_citations() -> bool:
-    """Переводить ли цитаты источников на язык синтеза (флаг профиля)."""
-    raw = os.environ.get("KB_TRANSLATE_QUOTES")
-    if raw is None:
-        raw = _pc.get("llm.translate_citations", False)
+    """Переводить ли цитаты источников на язык цитат (флаг профиля)."""
+    raw_env = os.environ.get("KB_TRANSLATE_QUOTES")
+    if raw_env is not None:
+        return str(raw_env).strip().lower() in ("1", "true", "yes", "on", "да")
+    # отдельный язык цитат старше старого булева флага: он и решает, нужен ли перевод
+    if _pc.get("llm.citations_language") not in (None, ""):
+        return citations_language() != "original"
+    raw = _pc.get("llm.translate_citations", False)
     if isinstance(raw, str):
         return raw.strip().lower() in ("1", "true", "yes", "on", "да")
     return bool(raw)
+
+
+def citations_language() -> str:
+    """Язык, на который переводятся цитаты: код, `synth` (как язык ответа) или `original`.
+
+    Нужен, когда ответ даётся на одном языке, а цитаты удобнее видеть на другом:
+    до этого ключа перевод всегда шёл на язык синтеза.
+    """
+    raw = os.environ.get("KB_CITATIONS_LANG")
+    if raw is None:
+        raw = _pc.get("llm.citations_language", "")
+    if not str(raw or "").strip():
+        # ключа нет — держим прежнее поведение по старому флагу translate_citations
+        legacy = _pc.get("llm.translate_citations", False)
+        if isinstance(legacy, str):
+            legacy = legacy.strip().lower() in ("1", "true", "yes", "on", "да")
+        return "synth" if legacy else "original"
+    code = str(raw).strip().lower()
+    if code in ("original", "origin", "оригинал", "off", "none", "нет"):
+        return "original"
+    if code in ("", "synth", "auto", "answer", "синтез", "как-в-ответе"):
+        return "synth"
+    return code if code in languages() else "synth"
 
 
 def prompt_templates() -> dict[str, str]:
@@ -171,6 +198,7 @@ def synth_settings() -> dict:
     """Текущие настройки синтеза для веб-панели (и значения по умолчанию)."""
     langs = languages()
     return {"language": synth_language(),
+            "citations_language": citations_language(),
             "translate_citations": translate_citations(),
             "languages": [{"code": code, "label": label} for code, label in langs.items()],
             "config": str(_pc.config_path() or "")}
@@ -325,8 +353,9 @@ def save_language_settings(payload: dict) -> dict:
     return language_settings()
 
 
-def save_synth_settings(language: str | None = None, translate_citations=None) -> dict:
-    """Сохранить язык синтеза и флаг перевода цитат в `project.yaml`.
+def save_synth_settings(language: str | None = None, translate_citations=None,
+                        citations_language: str | None = None) -> dict:
+    """Сохранить язык синтеза и язык цитат в `project.yaml`.
 
     Пишем в профиль, а не в память процесса: настройка должна действовать и в CLI,
     и в боте после перезапуска. `set_value` правит одну строку, комментарии целы.
@@ -336,8 +365,19 @@ def save_synth_settings(language: str | None = None, translate_citations=None) -
         if code not in languages():
             raise ValueError(f"неизвестный язык синтеза: {language}")
         _pc.set_value("llm.answer_language", code)
-    if translate_citations is not None:
+    if citations_language is not None:
+        code = str(citations_language).strip().lower()
+        if code not in ("synth", "original") and code not in languages():
+            raise ValueError(f"неизвестный язык цитат: {citations_language}")
+        if code == "auto":           # «как в вопросе» — это тот же synth для цитат
+            code = "synth"
+        _pc.set_value("llm.citations_language", code)
+        # старый булев флаг держим в согласии: его читают сборки без нового ключа
+        _pc.set_value("llm.translate_citations", code != "original")
+    elif translate_citations is not None:
         _pc.set_value("llm.translate_citations", bool(translate_citations))
+        _pc.set_value("llm.citations_language",
+                      "synth" if translate_citations else "original")
     _pc.reload()
     return synth_settings()
 
@@ -375,6 +415,131 @@ def definition_intent() -> dict:
 def cross_language() -> dict:
     """Настройки кросс-языкового поиска (перевод запроса на язык корпуса)."""
     return dict(_pc.get("search.cross_language") or {})
+
+
+# --- режим «исследование» -----------------------------------------------------
+
+def _as_bool(value, default: bool = False) -> bool:
+    """Булево из YAML/JSON/строки: «false» из формы не должно стать True."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true", "yes", "on", "да", "вкл")
+
+
+def research_settings() -> dict:
+    """Настройки режима «исследование» в нормализованном виде.
+
+    Профиль → умолчания (`project_config.DEFAULTS["research"]`). Числа
+    приводятся к int, промпты достраиваются умолчаниями: панель сохраняет
+    только изменённые ключи, остальные должны остаться рабочими.
+    """
+    defaults = _pc.DEFAULTS.get("research") or {}
+    conf = _pc.get("research") or {}
+    out = {**defaults, **(conf if isinstance(conf, dict) else {})}
+
+    prompts = dict(defaults.get("prompt") or {})
+    if isinstance(out.get("prompt"), dict):
+        for key, value in out["prompt"].items():
+            if str(value or "").strip():
+                prompts[str(key)] = str(value)
+
+    facets = out.get("facets")
+    if isinstance(facets, str):
+        facets = re.split(r"[,;\n]+", facets)
+    if not isinstance(facets, (list, tuple)):
+        facets = defaults.get("facets") or []
+
+    def num(key: str, default):
+        raw = out.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            return type(default)(raw)
+        except (TypeError, ValueError):
+            return default
+
+    return {"enabled": _as_bool(out.get("enabled"), True),
+            "bot": _as_bool(out.get("bot"), True),
+            "max_subqueries": max(2, num("max_subqueries", 5)),
+            "k_per_query": max(1, num("k_per_query", 4)),
+            "max_fragments": max(2, num("max_fragments", 20)),
+            "max_per_doc": max(1, num("max_per_doc", 2)),
+            "refine_rounds": max(0, num("refine_rounds", 1)),
+            "max_tokens": max(500, num("max_tokens", 6000)),
+            "time_budget_s": max(5.0, float(num("time_budget_s", 150.0))),
+            "plan_model": str(out.get("plan_model") or "").strip(),
+            "synth_model": str(out.get("synth_model") or "").strip(),
+            "facets": [str(x).strip() for x in facets if str(x).strip()],
+            "prompt": prompts}
+
+
+def save_research_settings(payload: dict) -> dict:
+    """Сохранить настройки исследования в `project.yaml` и вернуть новое состояние.
+
+    Скаляры правятся построчно (`set_value`), промпты и список аспектов — подблоками:
+    так комментарии профиля остаются на месте.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("ожидается объект с настройками исследования")
+    current = research_settings()
+    merged = dict(current)
+
+    for key in ("enabled", "bot"):
+        if payload.get(key) is not None:
+            merged[key] = _as_bool(payload[key])
+            _pc.set_value(f"research.{key}", merged[key])
+    for key, cast in (("max_subqueries", int), ("k_per_query", int),
+                      ("max_fragments", int), ("max_per_doc", int),
+                      ("refine_rounds", int), ("max_tokens", int),
+                      ("time_budget_s", float)):
+        raw = payload.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            value = cast(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"research.{key}: ожидается число, получено {raw!r}")
+        if value < 0:
+            raise ValueError(f"research.{key}: отрицательное значение")
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)          # 150.0 в профиле читается хуже, чем 150
+        _pc.set_value(f"research.{key}", value)
+        merged[key] = value
+    for key in ("plan_model", "synth_model"):
+        if payload.get(key) is not None:
+            value = str(payload[key]).strip()
+            _pc.set_value(f"research.{key}", value)
+            merged[key] = value
+
+    facets = payload.get("facets")
+    if facets is not None:
+        if isinstance(facets, str):
+            facets = re.split(r"[,;\n]+", facets)
+        clean = [str(x).strip() for x in facets if str(x).strip()]
+        if not clean:
+            raise ValueError("research.facets: список аспектов пуст")
+        _pc.set_value("research.facets", clean)
+        merged["facets"] = clean
+
+    prompts = payload.get("prompt")
+    if isinstance(prompts, dict) and prompts:
+        block = dict(merged.get("prompt") or {})
+        for key in ("plan", "synth"):
+            if prompts.get(key) is None:
+                continue
+            text = str(prompts[key]).strip()
+            if not text:
+                raise ValueError(f"research.prompt.{key}: пустой шаблон")
+            block[key] = text
+        _pc.set_blocks([("research", "prompt", block)])
+        merged["prompt"] = block
+
+    _pc.reload()
+    return research_settings()
 
 
 def api_key() -> str:

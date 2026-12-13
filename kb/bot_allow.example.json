@@ -1,0 +1,10 @@
+{
+  "owners": [111111111],
+  "users": [111111111, 222222222],
+  "groups": [-1001234567890],
+  "access": {
+    "u:111111111": {"projects": ["Evaluation", "Design"], "default": "Evaluation"},
+    "u:222222222": {"projects": ["Design"], "default": "Design"},
+    "g:-1001234567890": {"projects": ["Evaluation"], "default": "Evaluation"}
+  }
+}

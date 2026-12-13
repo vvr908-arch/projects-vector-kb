@@ -18,6 +18,7 @@ import argparse
 import json
 import mimetypes
 import os
+import queue
 import re
 import sys
 import threading
@@ -28,8 +29,9 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .. import (config, embed, enrich_links, exclusions, jobs, overrides, search,
-                service, setup_check, source_ingest, source_registry, store)
+from .. import (config, embed, enrich_links, exclusions, jobs, overrides,
+                research as research_mod, search, service, setup_check,
+                source_ingest, source_registry, store)
 
 STATIC_DIR = Path(__file__).with_name("static")
 DEFAULT_PORT = int(os.environ.get("KB_WEB_PORT") or 8770)
@@ -332,6 +334,19 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/ask/stream":
                 self._ask_stream(qs)
                 return
+            elif path == "/api/research/stream":
+                self._research_stream(qs)
+                return
+            elif path == "/api/research":
+                args = self._search_args(qs)
+                self._ok(service.research(
+                    (qs.get("q") or [""])[0],
+                    **{key: args.get(key) for key in self._FIND_KEYS},
+                    k=args["k"], plan_only=self._flag(qs.get("plan")),
+                    lang=(qs.get("lang") or [None])[0],
+                    translate_quotes=self._flag(qs.get("tq"))))
+            elif path == "/api/settings/research":
+                self._ok(config.research_settings())
             elif path == "/api/ask":
                 self._ok(service.ask((qs.get("q") or [""])[0], **self._search_args(qs),
                                      lang=(qs.get("lang") or [None])[0],
@@ -395,6 +410,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._ok(config.save_synth_settings(
                     language=lang if lang is not None else None,
                     translate_citations=None if tq is None else bool(tq)))
+            elif parsed.path == "/api/settings/research":
+                # лимиты и промпты режима «исследование» — тоже профиль, не код.
+                # Кэш ответов сбрасываем: иначе правка промпта не видна до TTL,
+                # и выглядит как «настройка не применилась»
+                out = config.save_research_settings(body)
+                service.reset_cache()
+                self._ok(out)
             elif parsed.path == "/api/ask":
                 self._ok(service.ask(
                     str(body.get("q") or ""),
@@ -691,6 +713,83 @@ class Handler(BaseHTTPRequestHandler):
             result["total_ms"] = round((time.perf_counter() - t0) * 1000)
             result["degraded"] = degraded
             if _sse_send(self, "answer", result):
+                _sse_send(self, "done", {"ms": result["total_ms"]})
+        except (BrokenPipeError, ConnectionResetError):
+            return                                # браузер закрыл вкладку — это не ошибка
+        except Exception as exc:                  # noqa: BLE001
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+            _sse_send(self, "error", {"message": f"{type(exc).__name__}: {exc}"})
+        _sse_end(self)
+
+    def _research_stream(self, qs) -> None:
+        """SSE исследования: stage → plan → progress → hits → stage(synth) → answer → done.
+
+        Работа идёт в отдельном потоке и общается с главным через очередь: писать
+        в сокет из двух потоков нельзя — кадры перемешаются. Фоновый поток кладёт
+        события, главный их отправляет и держит соединение комментариями, пока
+        модель думает (иначе поток закрывает антивирус/прокси/таймаут сокета).
+        """
+        question = (qs.get("q") or [""])[0].strip()
+        if not question:
+            self._err("пустой вопрос", 400)
+            return
+        if not research_mod.enabled():
+            self._err("режим «исследование» выключен в профиле (research.enabled)", 400)
+            return
+        args = self._search_args(qs)
+        plan_only = self._flag(qs.get("plan"))
+        lang = (qs.get("lang") or [None])[0]
+        tq = self._flag(qs.get("tq"))
+
+        _sse_start(self)
+        t0 = time.perf_counter()
+        try:
+            events: queue.Queue = queue.Queue()
+            box: dict = {}
+
+            def _emit(name: str, payload: dict) -> None:
+                events.put((name, payload))
+
+            def _work() -> None:
+                try:
+                    box["result"] = service.research(
+                        question, **{key: args.get(key) for key in self._FIND_KEYS},
+                        k=args["k"], plan_only=plan_only, lang=lang,
+                        translate_quotes=tq, emit=_emit)
+                except BaseException as exc:      # noqa: BLE001 — текст уйдёт в браузер
+                    box["error"] = exc
+                    box["trace"] = traceback.format_exc()
+                finally:
+                    events.put(("__end__", {}))
+
+            worker = threading.Thread(target=_work, name="kb-research", daemon=True)
+            worker.start()
+            waited = 0
+            while True:
+                try:
+                    name, payload = events.get(timeout=2.0)
+                except queue.Empty:
+                    waited += 2
+                    if not _sse_comment(self, f"исследование, {waited} с"):
+                        return                    # клиент ушёл — работу не ждём
+                    continue
+                waited = 0
+                if name == "__end__":
+                    break
+                if not _sse_send(self, name, payload):
+                    return
+            if "error" in box:
+                exc = box["error"]
+                print(box.get("trace") or "", file=sys.stderr, flush=True)
+                _sse_send(self, "error", {"message": f"исследование не удалось: "
+                                                      f"{type(exc).__name__}: {exc}"})
+                _sse_end(self)
+                return
+            result = box.get("result") or {}
+            result["total_ms"] = round((time.perf_counter() - t0) * 1000)
+            if result.get("plan_only"):
+                _sse_send(self, "done", {"ms": result["total_ms"], "plan_only": True})
+            elif _sse_send(self, "answer", result):
                 _sse_send(self, "done", {"ms": result["total_ms"]})
         except (BrokenPipeError, ConnectionResetError):
             return                                # браузер закрыл вкладку — это не ошибка

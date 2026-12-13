@@ -1582,6 +1582,23 @@ def ingest(slug: str, *, rebuild: bool = False, job=None) -> dict:
                      "prev_parts": (prev.get("parts") or [doc_id]) if prev else [],
                      "prev_chunks": prev.get("chunks") or 0})
 
+    # Один и тот же файл под двумя именами (повторное скачивание, копия «- копия»,
+    # файл и в папке, и загруженный в базу) не индексируем дважды: содержимое
+    # сравниваем по sha1. Приоритет «оставить» — файл из папки пользователя,
+    # а не загруженный в kb/data/sources: папка переиндексируется всегда.
+    origin_by_path = {str(f["path"]): f.get("origin") for f in files}
+    seen_sha: dict[str, dict] = {}
+    for p in sorted(plan, key=lambda x: 0 if origin_by_path.get(str(x["path"])) == "folder" else 1):
+        sha = p.get("sha1") or ""
+        if not sha:
+            continue
+        keeper = seen_sha.get(sha)
+        if keeper is None:
+            seen_sha[sha] = p
+            continue
+        p["status"] = "duplicate"
+        p["dup_of"] = keeper["doc_id"]
+
     pending = [p for p in plan if p["status"] in ("new", "changed", "missing", "error")]
     plan_ids = {p["doc_id"] for p in plan}
     gone_files = [doc_id for doc_id in manifest if doc_id not in plan_ids]
@@ -1594,6 +1611,23 @@ def ingest(slug: str, *, rebuild: bool = False, job=None) -> dict:
             jsonl_for(slug, doc).unlink()
         except OSError:
             pass
+    # копия, которая уже лежала в индексе, теперь дубль: её фрагменты снимаем
+    dup_dropped: list[str] = []
+    for p in plan:
+        if p.get("status") != "duplicate":
+            continue
+        prev = manifest.get(p["doc_id"]) or {}
+        if not prev:
+            continue
+        gone_parts.extend(prev.get("parts") or [p["doc_id"]])
+        gone_files.append(p["doc_id"])
+        dup_dropped.append(p["path"].name)
+        try:
+            jsonl_for(slug, p["doc_id"]).unlink()
+        except OSError:
+            pass
+    if dup_dropped:
+        journal(f"копии одного файла не индексируются: {', '.join(dup_dropped)}")
     journal(f"к разбору: {len(pending)}, без изменений: {len(plan) - len(pending)}, "
             f"исчезло файлов: {len(gone_files)}")
 
@@ -1601,9 +1635,14 @@ def ingest(slug: str, *, rebuild: bool = False, job=None) -> dict:
         step("done", 100, "всё уже в индексе")
         # «всё уже в индексе» — вернуть фактический объём, иначе интерфейс покажет 0
         # фрагментов у источника, где они есть
-        return {"source": slug, "files": len(files), "parsed": 0, "added": 0,
-                "removed": 0, "chunks": sum(present.values()), "skipped": len(plan),
-                "seconds": 0, "message": "изменений нет"}
+        early = {"source": slug, "files": len(files), "parsed": 0, "added": 0,
+                 "removed": 0, "chunks": sum(present.values()), "skipped": len(plan),
+                 "seconds": 0, "message": "изменений нет"}
+        early_dups = [{"file": p["path"].name, "path": str(p["path"]), "kept": p.get("dup_of", "")}
+                      for p in plan if p.get("status") == "duplicate"]
+        if early_dups:
+            early["duplicates"] = early_dups
+        return early
 
     # --- разбор и нарезка
     parsed: list[dict] = []
@@ -1720,6 +1759,10 @@ def ingest(slug: str, *, rebuild: bool = False, job=None) -> dict:
              "chunks": total_chunks, "skipped": len(plan) - len(pending),
              "failed": len([f for f in failed if f["status"] == "error"]),
              "seconds": round(float(result.get("seconds") or 0), 1)}
+    dups = [{"file": p["path"].name, "path": str(p["path"]), "kept": p.get("dup_of", "")}
+            for p in plan if p.get("status") == "duplicate"]
+    if dups:
+        stats["duplicates"] = dups
     reg.touch_ingest(slug, stats)
     step("done", 100, f"готово: +{stats['added']} фрагментов, в источнике {total_chunks}")
     return {"source": slug, **stats, "problems": failed}

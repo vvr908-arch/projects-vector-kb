@@ -489,7 +489,7 @@ function syncScope() {
     extra.push(`${roleLabel}: ${state.author}`);
   }
   // язык синтеза виден в строке выдачи только там, где он действует — в «Синтезе»
-  if (state.mode === 'ask' && state.lang) {
+  if (state.mode === 'ask' || state.mode === 'research') {
     const lang = (state.synthLangs || []).find((l) => l.code === state.lang);
     extra.push('язык синтеза: ' + (lang ? lang.label : state.lang) +
       (state.translateQuotes ? ' · цитаты с переводом' : ''));

@@ -221,9 +221,15 @@ def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
         sub = "SELECT chunk_id FROM chunk_codes WHERE kind = 'attach'"
         where.append(f"id {'IN' if has_attachments else 'NOT IN'} ({sub})")
     if project and project != "*":
-        # метка проекта есть у каждого фрагмента; project="!<метка>" — «всё, кроме этого проекта»
+        # метка проекта есть у каждого фрагмента; project="!<метка>" — «всё, кроме этого проекта».
+        # project может быть списком: у адресата бота бывает доступ к нескольким проектам.
         expr = "json_extract(meta_json, '$.project')"
-        if project.startswith("!"):
+        if isinstance(project, (list, tuple, set)):
+            keys = [str(p) for p in project if str(p or "").strip()]
+            if keys:
+                where.append(f"{expr} IN ({','.join('?' * len(keys))})")
+                params.extend(keys)
+        elif project.startswith("!"):
             where.append(f"(json_extract(meta_json, '$.project') IS NULL OR {expr} <> ?)")
             params.append(project[1:])
         else:

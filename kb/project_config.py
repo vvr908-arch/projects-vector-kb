@@ -158,6 +158,58 @@ DEFAULTS: dict = {
                        "термин, верни его общепринятый перевод.\n\n{text}"),
         },
     },
+    # Режим «исследование»: вопрос → план из нескольких запросов → слияние выдачи
+    # → синтез по разделам. Лимиты и промпты — настройка проекта, а не кода.
+    "research": {
+        "enabled": True,
+        # отдельный выключатель именно для Telegram-бота: команда платная
+        # (2–3 вызова модели), в группе её включают осознанно
+        "bot": True,
+        "max_subqueries": 5,
+        "k_per_query": 4,
+        "max_fragments": 20,
+        "max_per_doc": 2,
+        "refine_rounds": 1,
+        "max_tokens": 6000,
+        "time_budget_s": 150,
+        # пусто → llm.cheap_model для плана и llm.chat_model для синтеза
+        "plan_model": "",
+        "synth_model": "",
+        "facets": ["определение", "механизм и как работает", "участники и сроки",
+                   "цифры и факты", "ограничения и риски", "примеры"],
+        "prompt": {
+            "plan": (
+                "Ты готовишь поиск по локальной базе знаний проекта. Разбей "
+                "исследовательский вопрос на {max} поисковых запросов — по одному на "
+                "аспект темы: {facets}. Каждый запрос — короткая фраза из 2–8 слов, "
+                "без слов «найди», «расскажи», «что известно», без кавычек и нумерации. "
+                "Запросы не должны повторять друг друга и сам вопрос целиком: нужны "
+                "разные стороны темы, чтобы поиск не вернул одно и то же.\n"
+                "Вопрос: {question}\n"
+                "Верни ТОЛЬКО JSON без пояснений:\n"
+                '{"shape": "из каких разделов должен состоять ответ, одной строкой", '
+                '"subqueries": [{"q": "поисковый запрос", "aspect": "аспект"}]}'),
+            "synth": (
+                "Ты — аналитик по проекту внедрения {INTRO}. Отвечай ТОЛЬКО по "
+                "приведённым фрагментам.\n"
+                "Правила:\n"
+                "1. Ответ строится по аспектам исследования из плана: раздел на аспект, "
+                "в разделе 1–4 предложения по существу.\n"
+                "2. Каждое утверждение помечай ссылкой на фрагмент: [S1], [S2].\n"
+                "3. Если по аспекту во фрагментах ответа нет — напиши это прямо в его "
+                "разделе и не додумывай.\n"
+                "4. Если фрагменты противоречат друг другу — покажи оба и отметь расхождение.\n"
+                "5. Коды, номера, даты, формулы и наименования объектов переписывай точно, "
+                "как во фрагменте.\n"
+                "6. Заверши коротким разделом «Чего в материалах нет» по аспектам, где "
+                "ответа не нашлось.\n"
+                "7. Ссылайся только на те источники, где действительно есть ответ; не "
+                "перечисляй остальные и не пиши, что в них «упоминаний нет».\n"
+                "8. Если материалов не хватило ни по одному аспекту — начни ответ ровно "
+                "со слова NOTFOUND, затем одной строкой скажи, чего не хватает.\n"
+                "9. {QUOTE_RULES}\n\n{LANG_RULES}"),
+        },
+    },
     "sources": {},
     "scopes": [],
     "chunking": {},
@@ -293,15 +345,23 @@ def set_value(dotted: str, value: Any) -> dict:
     lines = raw.decode("utf-8").splitlines()
 
     def scalar(val: Any) -> str:
+        def one(text: Any) -> str:
+            text = str(text)
+            plain = re.fullmatch(r"[A-Za-z0-9_./:-]+", text) is not None
+            if plain and text.lower() not in ("true", "false", "null", "yes", "no",
+                                              "on", "off", "~"):
+                return text
+            return json.dumps(text, ensure_ascii=False)
+
         if isinstance(val, bool):
             return "true" if val else "false"
         if isinstance(val, (int, float)):
             return str(val)
-        text = str(val)
-        plain = re.fullmatch(r"[A-Za-z0-9_./:-]+", text) is not None
-        if plain and text.lower() not in ("true", "false", "null", "yes", "no", "on", "off", "~"):
-            return text
-        return json.dumps(text, ensure_ascii=False)
+        if isinstance(val, (list, tuple)):
+            # список — потоком в одну строку: `str(list)` дал бы python-представление
+            # («['a', 'b']») и в YAML это оказалось бы СТРОКОЙ, а не списком
+            return "[" + ", ".join(one(x) for x in val) + "]"
+        return one(val)
 
     head = re.compile(rf"^{re.escape(section)}\s*:\s*(#.*)?$")
     item = re.compile(rf"^(\s+){re.escape(key)}\s*:\s*(.*)$")
@@ -369,7 +429,18 @@ def _block_lines(key: str, value: dict) -> list[str]:
         return dumper.represent_sequence("tag:yaml.org,2002:seq", data,
                                          flow_style=bool(flow))
 
+    def _represent_str(dumper, data):
+        """Многострочные тексты — литеральным блоком (`|`), а не свёрнутой строкой.
+
+        Промпты и правила читает человек: дамп по умолчанию растягивает их на
+        десятки строк с пустыми строками между ними, и править такое в профиле
+        невозможно. Значение при этом разбирается обратно байт в байт.
+        """
+        style = "|" if "\n" in data else None
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
+
     _Dumper.add_representer(list, _represent_list)
+    _Dumper.add_representer(str, _represent_str)
     dumped = yaml.dump(value, Dumper=_Dumper, allow_unicode=True, sort_keys=False,
                        default_flow_style=False, width=10 ** 6)
     # дамп даёт корневые пары без отступа: сдвигаем их на 4, чтобы они оказались

@@ -8,7 +8,7 @@ import { watchJob, jobView } from './jobs.js';
 let wiz = null;                 // { overlay, step, state, jobId, logLines, state2 }
 const LEVEL = { ok: ['ok', 'ок'], warn: ['warn', 'внимание'], fail: ['bad', 'ошибка'] };
 
-const STEP_TITLES = ['Проверка окружения', 'Провайдер и модель', 'Индекс', 'Первый источник', 'Языки'];
+const STEP_TITLES = ['Проверка окружения', 'Провайдер и модель', 'Индекс', 'Первый источник', 'Языки', 'Исследование'];
 
 // Шаблоны правил синтеза и фразы отказа: правятся на шаге «Языки»
 const PROMPT_FIELDS = [
@@ -92,7 +92,8 @@ function go(step) {
   else if (step === 2) drawProvider();
   else if (step === 3) drawIndex();
   else if (step === 4) drawFirstSource();
-  else drawLanguage();
+  else if (step === 5) drawLanguage();
+  else drawResearch();
 }
 
 function nav(extraHtml, opts = {}) {
@@ -494,6 +495,127 @@ async function saveLanguage() {
     document.dispatchEvent(new CustomEvent('kb:language-changed'));
   } catch (e) {
     toast(e.message || 'не удалось сохранить языковые настройки');
+  }
+}
+
+// ------------------------------------------------------------------ шаг 6: исследование
+
+async function drawResearch() {
+  const body = wiz.overlay.querySelector('#wizBody');
+  body.innerHTML = '<div class="loading">читаю настройки исследования…</div>';
+  try {
+    wiz.research = await api('/api/settings/research');
+  } catch (e) {
+    body.innerHTML = `<div class="err">${escapeHtml(e.message || e)}</div>`;
+    return;
+  }
+  if (wiz) renderResearch();
+}
+
+function renderResearch() {
+  if (!wiz || !wiz.research) return;
+  const s = wiz.research;
+  const prompts = s.prompt || {};
+  const body = wiz.overlay.querySelector('#wizBody');
+  const numField = (id, label, value, hint, step) =>
+    '<label class="field">' +
+      `<span>${escapeHtml(label)}${hint ? ` <span class="hint">${escapeHtml(hint)}</span>` : ''}</span>` +
+      `<input id="${id}" type="number" min="0" step="${step || 1}" value="${escapeHtml(value)}"></label>`;
+
+  body.innerHTML =
+    '<div class="wiz-intro">Режим «исследование»: вопрос разбирается на аспекты, по каждому ' +
+    'идёт отдельный поиск, ответ строится по разделам. Промпты уходят модели как есть — ' +
+    'правьте их здесь, они сохраняются в <b>project.yaml</b> (секция <code>research:</code>) ' +
+    'и действуют в панели, CLI, боте и TUI.</div>' +
+
+    '<div class="two">' +
+      `<label class="chk"><input type="checkbox" id="rsOn" ${s.enabled ? 'checked' : ''}> ` +
+      'режим доступен в интерфейсах</label>' +
+      `<label class="chk"><input type="checkbox" id="rsBot" ${s.bot ? 'checked' : ''}> ` +
+      'команда /research в Telegram-боте</label>' +
+    '</div>' +
+
+    '<div class="two">' +
+      numField('rsMaxQ', 'Аспектов в плане', s.max_subqueries, '2–8') +
+      numField('rsK', 'Фрагментов на подзапрос', s.k_per_query) +
+    '</div>' +
+    '<div class="two">' +
+      numField('rsMaxFrag', 'Всего фрагментов в контексте', s.max_fragments) +
+      numField('rsPerDoc', 'Не больше одного документа', s.max_per_doc) +
+    '</div>' +
+    '<div class="two">' +
+      numField('rsRefine', 'Уточняющих проходов', s.refine_rounds, '0 — выключить') +
+      numField('rsBudget', 'Лимит времени, с', s.time_budget_s, '', 10) +
+    '</div>' +
+
+    '<div class="two">' +
+      '<label class="field"><span>Модель плана <span class="hint">пусто — llm.cheap_model</span></span>' +
+      `<input id="rsPlanModel" value="${escapeHtml(s.plan_model || '')}"></label>` +
+      '<label class="field"><span>Модель синтеза <span class="hint">пусто — llm.chat_model</span></span>' +
+      `<input id="rsSynthModel" value="${escapeHtml(s.synth_model || '')}"></label>` +
+    '</div>' +
+
+    '<label class="field"><span>Аспекты <span class="hint">через запятую — подсказки ' +
+    'планировщику и основа чернового плана</span></span>' +
+    `<input id="rsFacets" value="${escapeHtml((s.facets || []).join(', '))}"></label>` +
+
+    '<details class="wiz-det" open><summary>Промпт плана ' +
+    '<span class="mini">плейсхолдеры: {question}, {max}, {facets}</span></summary>' +
+    `<textarea id="rsPlanPrompt" rows="10">${escapeHtml(prompts.plan || '')}</textarea>` +
+    '<div class="mini">Плейсхолдер {question} обязателен: без него режим дописывает вопрос сам, ' +
+    'но формулировка задания остаётся вашей.</div></details>' +
+
+    '<details class="wiz-det"><summary>Промпт синтеза ' +
+    '<span class="mini">{INTRO}, {NO_ANSWER}, {QUOTE_RULES}, {LANG_RULES}</span></summary>' +
+    `<textarea id="rsPrompt" rows="14">${escapeHtml(prompts.synth || '')}</textarea>` +
+    '<div class="mini">Плейсхолдеры языка и цитат подставляются из настроек шага «Языки» — ' +
+    'не удаляйте их, иначе правила языка и перевода цитат перестанут действовать.</div></details>';
+
+  nav('<button class="btn primary" id="rsSave">Сохранить</button>' +
+      '<button class="btn" id="rsReset" title="Перечитать из project.yaml">Отменить правки</button>');
+  wiz.overlay.querySelector('#rsReset').onclick = () => drawResearch();
+  wiz.overlay.querySelector('#rsSave').onclick = () => saveResearch();
+}
+
+function readResearch() {
+  const body = wiz.overlay.querySelector('#wizBody');
+  const val = (id) => body.querySelector('#' + id).value.trim();
+  const int = (id, fallback) => {
+    const n = Number(val(id));
+    return Number.isFinite(n) ? Math.max(0, Math.round(n)) : fallback;
+  };
+  const budget = Number(val('rsBudget'));
+  return {
+    enabled: body.querySelector('#rsOn').checked,
+    bot: body.querySelector('#rsBot').checked,
+    max_subqueries: int('rsMaxQ', 5) || 5,
+    k_per_query: int('rsK', 4) || 4,
+    max_fragments: int('rsMaxFrag', 20) || 20,
+    max_per_doc: int('rsPerDoc', 2) || 2,
+    refine_rounds: int('rsRefine', 0),
+    time_budget_s: Number.isFinite(budget) && budget > 0 ? budget : 150,
+    plan_model: val('rsPlanModel'),
+    synth_model: val('rsSynthModel'),
+    facets: val('rsFacets').split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean),
+    prompt: { plan: val('rsPlanPrompt'), synth: val('rsPrompt') }
+  };
+}
+
+async function saveResearch() {
+  if (!wiz) return;
+  const payload = readResearch();
+  if (!payload.facets.length) { toast('список аспектов пуст: укажите хотя бы один'); return; }
+  if (!payload.prompt.plan || !payload.prompt.synth) {
+    toast('промпт плана и промпт синтеза не могут быть пустыми');
+    return;
+  }
+  try {
+    wiz.research = await api('/api/settings/research',
+                             { method: 'POST', body: JSON.stringify(payload) });
+    renderResearch();
+    toast('настройки исследования сохранены в project.yaml');
+  } catch (e) {
+    toast(e.message || 'не удалось сохранить настройки исследования');
   }
 }
 

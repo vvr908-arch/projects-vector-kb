@@ -218,6 +218,13 @@ export function renderRich(text) {
   return blocks.map((block) => {
     const inline = escapeHtml(block)
       .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      // метка источника [S2] → ссылка на файл этого источника (из книги-реестра)
+      .replace(/\[S(\d+)\]\(((?:[^()\s]|\([^()]*\))+)\)/g,
+        '<a class="cite" data-src="$1" href="$2" target="_blank" rel="noopener">S$1</a>')
+      // ссылка на первоисточник из книги-реестра: [название](адрес). Адреса реестра
+      // содержат скобки (…/DCD/DAC(2010)2/en/pdf), поэтому допускаем один уровень.
+      .replace(/\[([^\[\]]+)\]\(((?:[^()\s]|\([^()]*\))+)\)/g,
+        '<a href="$2" target="_blank" rel="noopener">$1</a>')
       .replace(/\[S(\d+)(?:[^\]]*)\]/g, '<span class="cite" data-src="$1">S$1</span>')
       .replace(/\n/g, '<br>');
     return `<p>${inline}</p>`;

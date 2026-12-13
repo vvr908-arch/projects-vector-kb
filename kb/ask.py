@@ -35,7 +35,8 @@ def _system_prompt(lang: str | None = None,
     return (SYSTEM.replace("{INTRO}", project_config.project_intro())
                   .replace("{NO_ANSWER}", phrases.get("no_answer") or "")
                   .replace("{LANG_RULES}", _lang_rules(code))
-                  .replace("{QUOTE_RULES}", _quote_rules(quotes, code)))
+                  .replace("{QUOTE_RULES}", _quote_rules(quotes, code,
+                                                         config.citations_language())))
 
 
 def _lang_name(code: str) -> str:
@@ -50,12 +51,22 @@ def _lang_rules(code: str) -> str:
     return _fmt(tpl.get("language") or "", language=_lang_name(code), code=code)
 
 
-def _quote_rules(translate: bool, code: str) -> str:
-    """Правило о цитатах из профиля: дословно в оригинале или с переводом."""
+def _quote_rules(translate: bool, code: str, target_code: str | None = None) -> str:
+    """Правило о цитатах из профиля: в оригинале или с переводом на язык цитат.
+
+    `target_code` — `llm.citations_language`: конкретный код или `synth` (как ответ).
+    """
     tpl = config.prompt_templates()
-    target = "язык ответа" if code == "auto" else f"язык синтеза ({_lang_name(code)})"
-    return _fmt(tpl.get("quote_on" if translate else "quote_off") or "",
-                target=target, language=_lang_name(code), code=code)
+    if not translate:
+        return _fmt(tpl.get("quote_off") or "", target="", language=_lang_name(code),
+                    code=code)
+    target_code = (target_code or config.citations_language()).strip().lower()
+    if target_code in ("", "synth"):
+        target = "язык ответа" if code == "auto" else f"язык синтеза ({_lang_name(code)})"
+    else:
+        target = f"язык {_lang_name(target_code)} ({target_code})"
+    return _fmt(tpl.get("quote_on") or "", target=target, language=_lang_name(code),
+                code=code)
 
 
 SYSTEM = """Ты — ассистент по проекту внедрения {INTRO}. Отвечай ТОЛЬКО по приведённым фрагментам.

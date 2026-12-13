@@ -64,6 +64,8 @@ HELP = """[bold]Команды[/bold]
                 [cyan]/scope почта-отправленные[/cyan] · [cyan]/scope мастер[/cyan] · [cyan]/scope всё[/cyan]
   [cyan]/анализ[/cyan]      разобрать моделью ПОСЛЕДНЮЮ выдачу (поиск не повторяется)
                 можно с уточнением: [cyan]/анализ выдели сроки и ответственных[/cyan]
+  [cyan]/исследование ВОПРОС[/cyan]  исследование темы: план из нескольких поисков,
+                ответ по разделам и что в базе не нашлось (2–3 вызова модели)
   [cyan]/c[/cyan]           список фрагментов последней выдачи (номера, размер, начало)
   [cyan]/c N[/cyan]         ПОЛНЫЙ текст фрагмента N (можно с позиции: [cyan]/c N 1500[/cyan])
                 [cyan]/c N+[/cyan] — следующий чанк документа, [cyan]/c N-[/cyan] — предыдущий,
@@ -1622,6 +1624,14 @@ def handle_command(line: str) -> bool:
     if low.startswith(("/analyze", "/анализ")):
         analyze_last(line.split(maxsplit=1)[1].strip() if " " in line else "")
         return True
+    if low.startswith("/research"):
+        rest = line.split(maxsplit=1)[1].strip() if " " in line else ""
+        if not rest:
+            con_out.print(Text("напишите вопрос: /исследование какие результаты оценки "
+                               "предусмотрены программой", style="yellow"))
+        else:
+            research_question(rest)
+        return True
     if low.startswith("/find"):
         rest = line[5:].strip()
         if rest:
@@ -1711,6 +1721,57 @@ def analyze_last(hint: str = "") -> None:
                            f"провайдером модели; фрагменты остаются доступны через /c N",
                            style="yellow"))
         return
+    result.setdefault("elapsed", time.time() - started)
+    show_answer(result)
+    try:
+        con = store.connect()
+        store.add_dialog(con, chat_id=0, user_id=0, question=question,
+                         answer=result.get("answer", ""))
+        HISTORY = store.last_dialog(con, chat_id=0, user_id=0, limit=2)
+        con.close()
+    except Exception:
+        pass
+
+
+def research_question(question: str) -> None:
+    """`/исследование` — план, поиски по аспектам и ответ по разделам.
+
+    План и прогресс печатаются по ходу: исследование идёт десятки секунд, и
+    молчащий экран читается как зависание. Ответ и источники показывает
+    `show_answer` — та же вёрстка, что у обычного вопроса.
+    """
+    from . import research as research_mod
+    if not research_mod.enabled():
+        con_out.print(Text("режим «исследование» выключен в профиле (research.enabled)",
+                           style="yellow"))
+        return
+    global HISTORY, LAST_QUERY
+    started = time.time()
+    LAST_QUERY = question
+
+    def emit(name: str, payload: dict) -> None:
+        if name == "plan":
+            con_out.print(Panel(Text(research_mod.format_plan(payload), overflow="fold"),
+                                border_style="cyan", title="План исследования",
+                                title_align="left"))
+        elif name == "progress":
+            note = " · уточнение" if payload.get("refine") else ""
+            con_out.print(Text(f"  ищу {payload.get('i')}/{payload.get('n')}: "
+                               f"«{payload.get('q')}»{note}", style="dim"))
+
+    try:
+        result = research_mod.run(question, k=K, lang=config.synth_language(),
+                                  emit=emit, **scopes.params(SCOPE))
+    except Exception as e:                   # нет сети / провайдер модели недоступен
+        con_out.print(Text(f"исследование недоступно ({type(e).__name__}: {e}) — "
+                           f"поиск локальный, он работает: /find {question}",
+                           style="yellow"))
+        return
+    if result.get("coverage"):
+        con_out.print(Text(research_mod.format_coverage(result["coverage"],
+                                                        result.get("aspects_ok"),
+                                                        result.get("aspects_total")),
+                           style="dim"))
     result.setdefault("elapsed", time.time() - started)
     show_answer(result)
     try:

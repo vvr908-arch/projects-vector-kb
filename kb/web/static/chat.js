@@ -20,9 +20,13 @@ function hitCard(hit, index) {
   // на первый найденный фрагмент, и лента остаётся на нём, а не на конце выдачи
   card.tabIndex = -1;
   const head = el('div', 'hit-h');
+  // имя документа — ссылка на первоисточник из книги-реестра (если он известен)
+  const titleHtml = hit.url
+    ? `<a class="hit-l" href="${escapeHtml(hit.url)}" target="_blank" rel="noopener">${escapeHtml(hit.title)}</a>`
+    : escapeHtml(hit.title);
   head.innerHTML =
     `<span class="hit-n">${index + 1}</span>` +
-    `<span class="hit-t" title="${escapeHtml(hit.label || hit.title)}">${escapeHtml(hit.title)}</span>` +
+    `<span class="hit-t" title="${escapeHtml(hit.label || hit.title)}">${titleHtml}</span>` +
     `<span class="tag">${escapeHtml(sourceShort(hit.source))}</span>` +
     (hit.same_doc ? '<span class="tag" title="этот документ уже был на странице выше">тот же документ</span>' : '') +
     `<span class="score">${hit.cos != null ? Number(hit.cos).toFixed(2) : ''}</span>`;
@@ -217,10 +221,34 @@ function fragsBlock(data) {
   return box;
 }
 
+// [S1] в тексте ответа — ссылка на первоисточник, если адрес известен.
+// renderRich размечает метки как .cite[data-src=N] без адреса: сам адрес знает
+// сервер (блок источников), в тексте цитаты его нет. Работает и для «Синтеза»,
+// и для «Исследования» — разметку делает один и тот же answerBlock.
+function linkCitations(root, sources) {
+  const url = {};
+  (sources || []).forEach((s) => { if (s && s.url) url[Number(s.n)] = s.url; });
+  root.querySelectorAll('.cite[data-src]').forEach((node) => {
+    if (node.tagName === 'A') return;           // модель уже дала [S1](адрес)
+    const href = url[Number(node.dataset.src)];
+    if (!href) return;
+    const a = document.createElement('a');
+    a.className = 'cite';
+    a.dataset.src = node.dataset.src;
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.title = 'Открыть источник S' + node.dataset.src;
+    a.textContent = node.textContent;
+    node.replaceWith(a);
+  });
+}
+
 function answerBlock(data) {
   const box = el('div', 'view-answer bubble');
   const text = el('div');
   text.innerHTML = renderRich(data.answer || '');
+  linkCitations(text, data.sources);
   box.appendChild(text);
 
   if (data.sources && data.sources.length) {
@@ -232,8 +260,12 @@ function answerBlock(data) {
         s.fr ? 'ФР ' + s.fr : '',
         s.page ? 'стр. ' + s.page : ''
       ].filter(Boolean).join(' · ');
-      row.innerHTML = `<span class="k">S${s.n}</span><span>` +
-        `<span class="t">${escapeHtml(s.title || s.label)}</span>` +
+      row.innerHTML = (s.url
+          ? `<a class="k" href="${escapeHtml(s.url)}" target="_blank" rel="noopener" title="Открыть источник S${s.n}">S${s.n}</a>`
+          : `<span class="k">S${s.n}</span>`) + '<span>' +
+        (s.url
+          ? `<a class="t" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(s.title || s.label)}</a>`
+          : `<span class="t">${escapeHtml(s.title || s.label)}</span>`) +
         (meta ? ' · ' + escapeHtml(meta) : '') +
         '</span>';
       if (s.url) {
@@ -272,6 +304,49 @@ function answerBlock(data) {
     metrics.innerHTML = bits.join('');
     box.appendChild(metrics);
   }
+  return box;
+}
+
+// --------------------------------------------------- исследование: план и покрытие
+// Режим «Исследование»: план (аспекты) показывается ВСЕГДА — иначе ответ выглядит
+// обычным, только длиннее, и непонятно, почему часть темы не раскрыта.
+function planBlock(plan) {
+  const subs = (plan && plan.subqueries) || [];
+  const box = el('div', 'view-plan bubble');
+  const head = el('div', 'plan-h');
+  head.innerHTML = `<b>План исследования</b> · аспектов: ${subs.length}` +
+    (plan && plan.shape ? ' · ' + escapeHtml(plan.shape) : '');
+  box.appendChild(head);
+  subs.forEach((s, i) => {
+    const row = el('div', 'plan-i');
+    row.innerHTML = `<span class="plan-n">${i + 1}</span>` +
+      `<span class="plan-a">${escapeHtml(s.aspect || 'аспект')}</span>` +
+      `<span class="plan-q">«${escapeHtml(s.q || '')}»</span>`;
+    box.appendChild(row);
+  });
+  if (plan && plan.reason) box.appendChild(el('div', 'hit-note', plan.reason));
+  return box;
+}
+
+function coverageBlock(data) {
+  const list = (data && data.coverage) || [];
+  if (!list.length) return null;
+  const ok = data.aspects_ok != null
+    ? data.aspects_ok : list.filter((c) => c.state === 'ok').length;
+  const box = el('div', 'view-cov bubble');
+  const head = el('div', 'cov-h');
+  head.innerHTML = `<b>Покрытие</b> · ${ok} из ${list.length} аспектов` +
+    (ok < list.length ? ' · <span class="cov-warn">часть темы материалами не закрыта</span>' : '');
+  box.appendChild(head);
+  list.forEach((c) => {
+    const mark = c.state === 'ok' ? `есть, фрагм. ${c.found}`
+      : (c.state === 'skipped' ? 'не искалось (лимит времени)' : 'нет материалов');
+    const row = el('div', 'cov-row ' + (c.state || ''));
+    row.innerHTML = `<span class="cov-a">${escapeHtml(c.aspect || 'аспект')}</span>` +
+      `<span class="cov-m">${escapeHtml(mark)}</span>`;
+    if (c.queries && c.queries.length) row.title = c.queries.join(' · ');
+    box.appendChild(row);
+  });
   return box;
 }
 
@@ -467,6 +542,123 @@ function askStream(query, msg, stageText) {
   };
 }
 
+// ------------------------------------------------------------- режим «исследование»
+// Тот же SSE, но кадров больше: plan → progress × N → hits → answer. План
+// показывается всегда (решение пользователя), покрытие — и до ответа, и после:
+// если материалов нет по части аспектов, это должно быть видно, а не выясняться
+// из текста модели.
+function researchStream(query, msg) {
+  if (eventSource) { eventSource.close(); eventSource = null; }
+  const pending = stageLine(msg, 'разбираю вопрос на аспекты…');
+  const url = '/api/research/stream?' + qs(currentParams(query, state.k));
+  const es = new EventSource(url);
+  eventSource = es;
+  let planShown = false;
+
+  const line = () => pending.querySelector('.stage span:last-child');
+
+  es.addEventListener('stage', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (!pending.parentElement) return;
+    if (d.stage === 'plan') line().textContent = 'разбираю вопрос на аспекты…';
+    else if (d.stage === 'search') line().textContent = 'ищу по аспектам…';
+    else if (d.stage === 'synth') {
+      line().textContent = `нашёл ${d.found} фрагм., синтезирую ответ по разделам…`;
+    }
+  });
+
+  es.addEventListener('plan', (ev) => {
+    const d = JSON.parse(ev.data);
+    const box = planBlock(d);
+    const old = msg.querySelector('.view-plan');
+    if (old) old.replaceWith(box);
+    else msg.appendChild(box);
+    planShown = true;
+  });
+
+  es.addEventListener('progress', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (!pending.parentElement) return;
+    line().textContent = `ищу ${d.i}/${d.n}: «${d.q}»` + (d.refine ? ' · уточнение' : '');
+  });
+
+  es.addEventListener('hits', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (pending.parentElement) pending.remove();
+    if (!d.hits || !d.hits.length) {
+      setWho(msg, 'исследование · ничего не найдено');
+      return;
+    }
+    setWho(msg, `${d.hits.length} фрагм. · исследование${planShown ? '' : ''}`);
+    if (!msg.querySelector('.view-frags')) {
+      d.from = state.from;
+      d.to = state.to;
+      const box = fragsBlock(d);
+      msg.appendChild(box);
+      if (fullMode) applyFullMode(true);
+      focusFirstHit(box);
+      if (!state.last) state.last = {};
+      state.last.hits = d.hits;
+      state.last.query = query;
+    }
+    const cov = coverageBlock(d);
+    if (cov) {
+      const old = msg.querySelector('.view-cov');
+      if (old) old.replaceWith(cov);
+      else msg.appendChild(cov);
+    }
+  });
+
+  es.addEventListener('answer', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (pending.parentElement) pending.remove();
+    msg.appendChild(answerBlock(d));
+    const cov = coverageBlock(d);
+    if (cov) {
+      const old = msg.querySelector('.view-cov');
+      if (old) old.replaceWith(cov);
+      else msg.appendChild(cov);
+    }
+    if (!state.last) state.last = {};
+    state.last.ask = d;
+    state.last.research = d;
+    const cov_note = d.aspects_total
+      ? ` · аспектов ${d.aspects_ok} из ${d.aspects_total}` : '';
+    setWho(msg, `исследование · ${d.found ? 'ответ по ' + (d.sources ? d.sources.length : 0) + ' источникам' : 'нет данных'}` +
+      cov_note + ` · ${(d.elapsed != null ? Number(d.elapsed).toFixed(1) : '—')} с` +
+      (d.partial ? ' · часть аспектов без материалов' : ''));
+    focusFirstHit(msg.querySelector('.view-answer'));
+  });
+
+  es.addEventListener('error', (ev) => {
+    // сетевой обрыв приходит без data — его разбирает onerror ниже
+    if (!ev.data) return;
+    let message = 'поток прервался';
+    try { message = JSON.parse(ev.data).message || message; } catch (e) { /* не наш кадр */ }
+    es.close();
+    eventSource = null;
+    if (pending.parentElement) pending.remove();
+    msg.appendChild(errorBlock(message));
+  });
+
+  es.addEventListener('done', () => {
+    es.close();
+    eventSource = null;
+  });
+
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED) return;
+    es.close();
+    eventSource = null;
+    if (pending.parentElement) pending.remove();
+    if (!msg.querySelector('.view-answer')) {
+      msg.appendChild(errorBlock('соединение с сервером прервалось — запустите исследование ' +
+        'заново. Если повторяется: откройте окно «База знаний — веб-панель», там причина ' +
+        'последней ошибки (трейс python).'));
+    }
+  };
+}
+
 // ------------------------------------------------------- карточка требования (/fr)
 // `/fr <код>` даёт тот же ответ, что бот и TUI: реестр ФР мастер-файла, наличие ЧТЗ
 // со ссылкой на первоисточник и обсуждения кода в чатах/почте/встречах. Раньше ввод
@@ -625,29 +817,48 @@ export function send() {
   state.highlight = text;      // карточка фрагмента подсвечивает те же слова, что и выдача
   ta.value = '';
   ta.style.height = '32px';
-  if (state.mode === 'ask') askStream(text, msg);
+  if (state.mode === 'research') researchStream(text, msg);
+  else if (state.mode === 'ask') askStream(text, msg);
   else searchOnly(text, msg);
 }
 
 // переключение режима: показываем то, что уже есть; синтез досчитываем по требованию
+const MODES = {
+  frags: {
+    hint: 'BM25 + bge-m3, без модели',
+    composer: 'модель не вызывается',
+    placeholder: 'Найти фрагменты по базе: код ФР, объект, формулировка…'
+  },
+  ask: {
+    hint: 'синтез ответа моделью, цитаты обязательны',
+    composer: 'вызов модели, цитаты',
+    placeholder: 'Спросить по базе: код ФР, объект, договорённость…'
+  },
+  research: {
+    hint: 'исследование: план из нескольких поисков, ответ по разделам',
+    composer: '2–3 вызова модели, план и покрытие',
+    placeholder: 'Исследовательский вопрос: что известно про … и чего в базе не хватает'
+  }
+};
+
 export function applyMode(mode, { rerun = true } = {}) {
+  if (!MODES[mode]) mode = 'frags';
   state.mode = mode;
   document.body.dataset.mode = mode;
   document.querySelectorAll('#modeSeg button').forEach((b) => {
     b.classList.toggle('on', b.dataset.mode === mode);
   });
-  $('#modeHint').textContent = mode === 'frags'
-    ? 'BM25 + bge-m3, без модели'
-    : 'синтез ответа моделью, цитаты обязательны';
-  $('#composerMode').textContent = mode === 'frags' ? 'модель не вызывается' : 'вызов модели, цитаты';
+  $('#modeHint').textContent = MODES[mode].hint;
+  $('#composerMode').textContent = MODES[mode].composer;
   // строка «выбрано» показывает язык синтеза только в режиме «Синтез»: сообщаем
   // панели о смене режима, чтобы она перерисовала подпись (syncScope в app.js)
   document.dispatchEvent(new CustomEvent('kb:mode-changed', { detail: { mode } }));
-  $('#q').placeholder = mode === 'frags'
-    ? 'Найти фрагменты по базе: код ФР, объект, формулировка…'
-    : 'Спросить по базе: код ФР, объект, договорённость…';
+  $('#q').placeholder = MODES[mode].placeholder;
 
   if (!rerun || !lastMessage || !lastQuery) return;
+  // исследование при переключении НЕ перезапускаем: это 2–3 вызова модели.
+  // Пользователь нажмёт Enter — тогда и пойдёт.
+  if (mode === 'research') return;
   if (mode === 'ask' && !lastMessage.querySelector('.view-answer')) {
     // фрагменты уже есть — синтез идёт поверх них (поиск возьмётся из кэша сервера).
     // Плашку создаёт сам askStream: раньше она добавлялась здесь отдельно, а снимал её

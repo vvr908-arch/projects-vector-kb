@@ -541,6 +541,53 @@ def cmd_ask(args) -> None:
     print(f"\nвсего {round((time.time() - t0) * 1000)} мс")
 
 
+# что из фильтров CLI понимает research.run (bp/ft/origin/folder/space — только поиск)
+_RESEARCH_KEYS = ("source", "chtz", "fr", "date_from", "date_to", "project",
+                  "author", "has_attachments", "doc_id", "section")
+
+
+def cmd_research(args) -> None:
+    """Режим «исследование»: план → поиски по аспектам → ответ по разделам."""
+    from . import research as research_mod
+    t0 = time.time()
+    params = {k: v for k, v in _search_params(args).items() if k in _RESEARCH_KEYS}
+    try:
+        result = research_mod.run(args.query, k=args.k, threshold=args.threshold,
+                                  max_subqueries=args.max_queries,
+                                  plan_only=args.plan_only, lang=args.lang,
+                                  translate_quotes=args.translate_quotes,
+                                  model=args.model, **params)
+    except Exception as e:      # noqa: BLE001 — нет сети / режим выключен
+        print(f"исследование не выполнено ({type(e).__name__}: {e}).")
+        return
+    if args.json:
+        print(json.dumps({"question": args.query, "found": result.get("found"),
+                          "plan": result.get("plan"), "coverage": result.get("coverage"),
+                          "searches": result.get("searches"),
+                          "aspects_ok": result.get("aspects_ok"),
+                          "aspects_total": result.get("aspects_total"),
+                          "partial": result.get("partial"),
+                          "answer": result.get("answer"), "usage": result.get("usage"),
+                          "model": result.get("model"), "elapsed": result.get("elapsed"),
+                          "sources": [g.get("label") for g in result.get("groups") or []]},
+                         ensure_ascii=False, indent=2, default=str))
+        return
+    print(research_mod.format_plan(result.get("plan") or {}))
+    if args.plan_only:
+        return
+    if result.get("coverage"):
+        print()
+        print(research_mod.format_coverage(result["coverage"],
+                                          result.get("aspects_ok"),
+                                          result.get("aspects_total")))
+        print()
+    print(ask_mod.format_answer(result))
+    if result.get("partial"):
+        print(f"\n⚠ ответ не по всем аспектам: покрыто {result.get('aspects_ok')} "
+              f"из {result.get('aspects_total')} — см. покрытие выше")
+    print(f"\nвсего {round((time.time() - t0) * 1000)} мс")
+
+
 def cmd_usage(args) -> None:
     con = store.connect()
     store.init_schema(con)
@@ -702,6 +749,23 @@ def cmd_doctor(args) -> None:
     else:
         rows.append((ok, "эмбеддинги", detail))
 
+    # 4a. книги-реестры: по ним имя документа в выдаче становится ссылкой
+    try:
+        from . import ref_links
+        regs = ref_links.status()
+        if not regs["registries"]:
+            rows.append((warn, "ссылки источников",
+                         "книги-реестры не заданы (profile: links.registries)"))
+        elif regs["errors"]:
+            rows.append((warn, "ссылки источников",
+                         f"записей {regs['pairs']}, ошибки: {'; '.join(regs['errors'])[:160]}"))
+        else:
+            rows.append((ok, "ссылки источников",
+                         f"{regs['pairs']} записей из {len(regs['registries'])} "
+                         f"книг-реестров; кэш {regs['built']}"))
+    except Exception as e:                                 # noqa: BLE001 — диагностика не падает
+        rows.append((warn, "ссылки источников", f"{type(e).__name__}: {e}"))
+
     if args.net:
         import requests
         try:
@@ -862,6 +926,22 @@ def main(argv=None) -> int:
     as_.add_argument("--no-translate-quotes", dest="translate_quotes", action="store_const",
                      const=False, default=None, help="цитаты в оригинале")
     as_.set_defaults(func=cmd_ask)
+
+    rs = sub.add_parser("research",
+                        help="режим «исследование»: план → поиски по аспектам → ответ по разделам")
+    rs.add_argument("query", help="исследовательский вопрос (не поисковая фраза)")
+    _add_search_args(rs, batch=False)
+    rs.add_argument("--model", help="модель синтеза (пусто — research.synth_model / llm.chat_model)")
+    rs.add_argument("--max-queries", type=int, default=None, dest="max_queries",
+                    help="сколько поисковых запросов строить в плане (по умолчанию research.max_subqueries)")
+    rs.add_argument("--plan-only", action="store_true", help="показать план и остановиться")
+    rs.add_argument("--json", action="store_true", help="машинный вывод: план, покрытие, ответ")
+    rs.add_argument("--lang", help="язык синтеза: код из llm.languages (ru, en, auto…)")
+    rs.add_argument("--translate-quotes", dest="translate_quotes", action="store_const",
+                    const=True, default=None, help="цитаты с переводом на язык синтеза")
+    rs.add_argument("--no-translate-quotes", dest="translate_quotes", action="store_const",
+                    const=False, default=None, help="цитаты в оригинале")
+    rs.set_defaults(func=cmd_research)
 
     args = ap.parse_args(argv)
     if getattr(args, "embed", None):

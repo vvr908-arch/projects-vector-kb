@@ -234,6 +234,16 @@ def url_for_hit(con, hit: dict) -> tuple[str | None, str]:
         ).fetchone()
         if row:
             return row[0], "registry"
+    # книга-реестр источников: адрес файла документа живёт в Excel, а не в самом
+    # документе. Проход `kb.ref_links --apply` обычно уже вписал его в meta_json,
+    # здесь — фолбэк для документов, добавленных после прохода.
+    try:
+        from . import ref_links
+        book_url = ref_links.url_for(meta.get("file"), hit.get("doc_title"))
+    except Exception:                                  # noqa: BLE001 — нет openpyxl/книги
+        book_url = None
+    if book_url:
+        return book_url, "book"
     return None, ""
 
 
