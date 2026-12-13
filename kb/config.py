@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 
 from . import project_config as _pc
 
@@ -100,6 +101,72 @@ def translate_citations() -> bool:
     return bool(raw)
 
 
+def prompt_templates() -> dict[str, str]:
+    """Шаблоны правил синтеза (профиль: `llm.prompt`).
+
+    Плейсхолдеры: {language} — название языка, {code} — код, {target} — на что
+    переводить цитату. Пустой шаблон в профиле не затирает умолчание.
+    """
+    conf = _pc.get("llm.prompt") or {}
+    defaults = (_pc.DEFAULTS.get("llm") or {}).get("prompt") or {}
+    out = {str(k): str(v) for k, v in defaults.items()}
+    if isinstance(conf, dict):
+        for key, value in conf.items():
+            if value is not None and str(value).strip():
+                out[str(key)] = str(value)
+    return out
+
+
+def refusal_phrases(code: str) -> dict[str, str]:
+    """Служебные фразы отказа для языка синтеза (профиль: `llm.refusal`).
+
+    Незнакомый язык получает `en`, затем `ru`: фразу пишет код, и она не должна
+    оставаться на чужом языке.
+    """
+    conf = _pc.get("llm.refusal") or {}
+    defaults = (_pc.DEFAULTS.get("llm") or {}).get("refusal") or {}
+    merged: dict[str, dict] = {}
+    for source in (defaults, conf if isinstance(conf, dict) else {}):
+        for lang, values in source.items():
+            if isinstance(values, dict):
+                merged.setdefault(str(lang).lower(), {}).update(
+                    {str(k): str(v) for k, v in values.items() if v is not None})
+    base = merged.get("en") or merged.get("ru") or {}
+    out = dict(base)
+    out.update(merged.get(str(code).lower()) or {})
+    return out
+
+
+def cross_language_settings() -> dict:
+    """Настройки кросс-языкового поиска в нормализованном виде (для панели)."""
+    defaults = (_pc.DEFAULTS.get("search") or {}).get("cross_language") or {}
+    conf = _pc.get("search.cross_language") or {}
+    out = {**defaults, **(conf if isinstance(conf, dict) else {})}
+
+    languages = out.get("languages") or []
+    if isinstance(languages, str):
+        languages = re.split(r"[,;\s]+", languages)
+    langs = [str(x).strip().lower() for x in languages if str(x).strip()]
+
+    apply_to = "definition" if str(out.get("apply_to") or "") == "definition" else "all"
+    target = str(out.get("target_lang") or "").strip().lower() or (langs[0] if langs else "ru")
+    term_map = out.get("term_map") or {}
+    if isinstance(term_map, str):
+        term_map = dict(
+            (line.split("=", 1)[0].strip(), line.split("=", 1)[1].strip())
+            for line in term_map.splitlines() if "=" in line)
+    terms = ({str(k).strip(): str(v).strip() for k, v in term_map.items()}
+             if isinstance(term_map, dict) else {})
+
+    return {"enabled": bool(out.get("enabled")),
+            "languages": langs,
+            "apply_to": apply_to,
+            "target_lang": target,
+            "model": str(out.get("model") or ""),
+            "prompt": str(out.get("prompt") or defaults.get("prompt") or ""),
+            "term_map": terms}
+
+
 def synth_settings() -> dict:
     """Текущие настройки синтеза для веб-панели (и значения по умолчанию)."""
     langs = languages()
@@ -107,6 +174,155 @@ def synth_settings() -> dict:
             "translate_citations": translate_citations(),
             "languages": [{"code": code, "label": label} for code, label in langs.items()],
             "config": str(_pc.config_path() or "")}
+
+
+def language_settings() -> dict:
+    """Все языковые настройки одной структурой — для формы в панели."""
+    langs = languages()
+    refusals = _pc.get("llm.refusal") or {}
+    defaults = (_pc.DEFAULTS.get("llm") or {}).get("refusal") or {}
+    phrases: dict[str, dict] = {}
+    for source in (defaults, refusals if isinstance(refusals, dict) else {}):
+        for code, values in source.items():
+            if isinstance(values, dict):
+                phrases.setdefault(str(code).lower(), {}).update(
+                    {str(k): str(v) for k, v in values.items() if v is not None})
+    return {**synth_settings(),
+            "prompt": prompt_templates(),
+            "refusal": phrases,
+            "cross_language": cross_language_settings()}
+
+
+def _clean_languages(raw) -> dict[str, str]:
+    """Проверить и нормализовать список языков: код → название."""
+    if isinstance(raw, dict):
+        pairs = list(raw.items())
+    elif isinstance(raw, list):
+        pairs = [(str(x.get("code") or ""), str(x.get("label") or ""))
+                 for x in raw if isinstance(x, dict)]
+    else:
+        raise ValueError("languages: ожидается список {code, label} или словарь")
+    out: dict[str, str] = {}
+    for code, label in pairs:
+        code = str(code).strip().lower()
+        label = str(label).strip()
+        if not code and not label:
+            continue
+        if code != "auto" and not re.fullmatch(r"[a-z]{2,8}", code):
+            raise ValueError(f"код языка «{code}»: 2–8 латинских букв или auto")
+        if not label:
+            raise ValueError(f"язык «{code}»: пустое название")
+        out[code] = label
+    if not out:
+        raise ValueError("список языков пуст")
+    if "auto" in out:
+        out["auto"] = out.pop("auto")
+    return out
+
+
+def save_language_settings(payload: dict) -> dict:
+    """Сохранить языковые настройки в `project.yaml` и вернуть новое состояние.
+
+    Пишутся блоки: список языков, шаблоны промпта, фразы отказа, кросс-язык —
+    одной записью файла. Язык ответа и флаг цитат — отдельными строками, чтобы
+    их можно было менять из быстрых контролов панели.
+    """
+    items: list[tuple[str, str, dict]] = []
+
+    langs = _clean_languages(payload["languages"]) if payload.get("languages") is not None else None
+    if langs is not None:
+        items.append(("llm", "languages", langs))
+
+    prompts = payload.get("prompt")
+    if prompts is not None:
+        if not isinstance(prompts, dict):
+            raise ValueError("prompt: ожидается словарь шаблонов")
+        merged = prompt_templates()
+        for key, value in prompts.items():
+            key = str(key)
+            if key not in ("language", "language_auto", "quote_on", "quote_off"):
+                raise ValueError(f"prompt: неизвестный шаблон «{key}»")
+            text = str(value or "").strip()
+            if not text:
+                raise ValueError(f"prompt.{key}: пустой шаблон")
+            merged[key] = text
+        items.append(("llm", "prompt", merged))
+
+    refusal = payload.get("refusal")
+    if refusal is not None:
+        if not isinstance(refusal, dict):
+            raise ValueError("refusal: ожидается словарь по языкам")
+        merged = {code: dict(values) for code, values in
+                  (_pc.get("llm.refusal") or {}).items() if isinstance(values, dict)}
+        for code, values in refusal.items():
+            code = str(code).strip().lower()
+            if code != "auto" and not re.fullmatch(r"[a-z]{2,8}", code):
+                raise ValueError(f"refusal: код языка «{code}»")
+            if not isinstance(values, dict):
+                raise ValueError(f"refusal.{code}: ожидается словарь фраз")
+            bucket = merged.setdefault(code, {})
+            for key, text in values.items():
+                key = str(key)
+                if key not in ("no_answer", "no_answer_empty", "no_answer_document"):
+                    raise ValueError(f"refusal.{code}: неизвестная фраза «{key}»")
+                text = str(text or "").strip()
+                if not text:
+                    raise ValueError(f"refusal.{code}.{key}: пустая фраза")
+                bucket[key] = text
+        # фразы удалённых языков не должны оставаться сиротами в профиле
+        allowed = set(langs) if langs is not None else set(languages())
+        merged = {code: values for code, values in merged.items() if code in allowed}
+        items.append(("llm", "refusal", merged))
+
+    cross = payload.get("cross_language")
+    if cross is not None:
+        if not isinstance(cross, dict):
+            raise ValueError("cross_language: ожидается словарь")
+        merged = cross_language_settings()
+        merged.update({k: v for k, v in cross.items() if v is not None})
+        lines_in = merged.get("languages")
+        if isinstance(lines_in, str):
+            lines_in = re.split(r"[,;\s]+", lines_in)
+        codes = [str(x).strip().lower() for x in (lines_in or []) if str(x).strip()]
+        for code in codes:
+            if code != "auto" and not re.fullmatch(r"[a-z]{2,8}", code):
+                raise ValueError(f"cross_language: код языка «{code}»")
+        apply_to = "definition" if str(merged.get("apply_to")) == "definition" else "all"
+        target = str(merged.get("target_lang") or "").strip().lower()
+        if not target:
+            raise ValueError("cross_language.target_lang: пусто")
+        term_map = merged.get("term_map") or {}
+        if isinstance(term_map, list):
+            term_map = dict((str(x).split("=", 1) + [""])[:2] for x in term_map if "=" in str(x))
+        if not isinstance(term_map, dict):
+            raise ValueError("cross_language.term_map: ожидается словарь")
+        merged.update({
+            "enabled": bool(merged.get("enabled")),
+            "languages": codes,
+            "apply_to": apply_to,
+            "target_lang": target,
+            "model": str(merged.get("model") or "").strip(),
+            "prompt": str(merged.get("prompt") or "").strip(),
+            "term_map": {str(k).strip(): str(v).strip() for k, v in term_map.items()},
+        })
+        items.append(("search", "cross_language", merged))
+
+    if items:
+        _pc.set_blocks(items)
+
+    language = payload.get("language")
+    if language is not None and str(language).strip():
+        code = str(language).strip().lower()
+        if code not in languages():
+            raise ValueError(f"неизвестный язык синтеза: {language}")
+        _pc.set_value("llm.answer_language", code)
+
+    tq = payload.get("translate_citations")
+    if tq is not None:
+        _pc.set_value("llm.translate_citations", bool(tq))
+
+    _pc.reload()
+    return language_settings()
 
 
 def save_synth_settings(language: str | None = None, translate_citations=None) -> dict:

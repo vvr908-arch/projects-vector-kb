@@ -321,6 +321,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/settings/synth":
                 # язык синтеза и перевод цитат: текущие значения + варианты для селекта
                 self._ok(config.synth_settings())
+            elif path == "/api/settings/language":
+                # полный набор языковых настроек: языки, шаблоны промпта, фразы
+                # отказа, кросс-языковой поиск — для формы «Языки»
+                self._ok(config.language_settings())
             elif path == "/api/warm":
                 if not WARMED.is_set():
                     prewarm()
@@ -381,7 +385,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self._library_post(parsed.path, body):
                 return
-            if parsed.path == "/api/settings/synth":
+            if parsed.path == "/api/settings/language":
+                # вся языковая настройка одной формой: сохраняется в project.yaml
+                self._ok(config.save_language_settings(body))
+            elif parsed.path == "/api/settings/synth":
                 # сохранение в project.yaml: настройка должна действовать и вне панели
                 lang = body.get("language")
                 tq = body.get("translate_citations")

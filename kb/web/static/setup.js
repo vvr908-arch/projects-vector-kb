@@ -8,7 +8,20 @@ import { watchJob, jobView } from './jobs.js';
 let wiz = null;                 // { overlay, step, state, jobId, logLines, state2 }
 const LEVEL = { ok: ['ok', 'ок'], warn: ['warn', 'внимание'], fail: ['bad', 'ошибка'] };
 
-const STEP_TITLES = ['Проверка окружения', 'Провайдер и модель', 'Индекс', 'Первый источник'];
+const STEP_TITLES = ['Проверка окружения', 'Провайдер и модель', 'Индекс', 'Первый источник', 'Языки'];
+
+// Шаблоны правил синтеза и фразы отказа: правятся на шаге «Языки»
+const PROMPT_FIELDS = [
+  ['language', 'Правило языка ответа', '{language} — название языка, {code} — код'],
+  ['language_auto', 'Правило для «как в вопросе»', 'когда язык синтеза — auto'],
+  ['quote_on', 'Цитаты с переводом', '{target} — на что переводить'],
+  ['quote_off', 'Цитаты в оригинале', 'когда перевод выключен']
+];
+const REFUSAL_FIELDS = [
+  ['no_answer', 'нет ответа'],
+  ['no_answer_empty', 'поиск пуст'],
+  ['no_answer_document', 'нет в документе']
+];
 
 // ------------------------------------------------------------------ модалка
 
@@ -78,7 +91,8 @@ function go(step) {
   if (step === 1) drawChecks();
   else if (step === 2) drawProvider();
   else if (step === 3) drawIndex();
-  else drawFirstSource();
+  else if (step === 4) drawFirstSource();
+  else drawLanguage();
 }
 
 function nav(extraHtml, opts = {}) {
@@ -86,7 +100,7 @@ function nav(extraHtml, opts = {}) {
   foot.innerHTML = extraHtml +
     '<span class="grow"></span>' +
     (wiz.step > 1 ? '<button class="btn ghost" id="wPrev">Назад</button>' : '') +
-    (wiz.step < 4 ? '<button class="btn primary" id="wNext">Далее</button>'
+    (wiz.step < STEP_TITLES.length ? '<button class="btn primary" id="wNext">Далее</button>'
       : '<button class="btn primary" id="wDone">Готово</button>') +
     '<button class="btn ghost" id="wSkip" title="Не показывать мастер при следующем запуске">' +
     'больше не показывать</button>';
@@ -292,6 +306,195 @@ function drawFirstSource() {
     close(true);
     document.dispatchEvent(new CustomEvent('kb:source-open', { detail: { slug: '' } }));
   };
+}
+
+// ------------------------------------------------------------------ шаг 5: языки
+
+async function drawLanguage() {
+  const body = wiz.overlay.querySelector('#wizBody');
+  body.innerHTML = '<div class="loading">читаю языковые настройки…</div>';
+  try {
+    wiz.lang = await api('/api/settings/language');
+  } catch (e) {
+    body.innerHTML = `<div class="err">${escapeHtml(e.message || e)}</div>`;
+    return;
+  }
+  if (wiz) renderLanguage();
+}
+
+function renderLanguage() {
+  if (!wiz || !wiz.lang) return;
+  const s = wiz.lang;
+  const langs = s.languages || [];
+  const cross = s.cross_language || {};
+  const body = wiz.overlay.querySelector('#wizBody');
+
+  const langOptions = (selected) => (langs.length ? langs : [{ code: 'ru', label: 'русский' }])
+    .map((l) => `<option value="${escapeHtml(l.code)}" ${l.code === selected ? 'selected' : ''}>` +
+      `${escapeHtml(l.label)} · ${escapeHtml(l.code)}</option>`).join('');
+
+  const langRows = langs.map((l) =>
+    '<div class="langrow">' +
+      `<input class="code" value="${escapeHtml(l.code)}" aria-label="код языка">` +
+      `<input class="label" value="${escapeHtml(l.label)}" aria-label="название языка">` +
+      '<button class="btn tiny ghost" data-del title="Удалить язык">×</button></div>').join('');
+
+  const prompts = s.prompt || {};
+  const promptFields = PROMPT_FIELDS.map(([key, label, hint]) =>
+    '<label class="field">' +
+      `<span>${escapeHtml(label)} <span class="hint">${escapeHtml(hint)}</span></span>` +
+      `<textarea data-prompt="${key}" rows="3">${escapeHtml(prompts[key] || '')}</textarea></label>`).join('');
+
+  const refusal = s.refusal || {};
+  const refRows = langs.filter((l) => l.code !== 'auto').map((l) => {
+    const vals = refusal[l.code] || {};
+    return `<div class="refgrid" data-ref="${escapeHtml(l.code)}">` +
+      `<span class="hd">${escapeHtml(l.code)}</span>` +
+      REFUSAL_FIELDS.map(([key, title]) =>
+        `<input data-phrase="${key}" value="${escapeHtml(vals[key] || '')}" title="${escapeHtml(title)}">`).join('') +
+      '</div>';
+  }).join('');
+
+  const terms = Object.entries(cross.term_map || {})
+    .map(([k, v]) => `${k} = ${v}`).join('\n');
+
+  body.innerHTML =
+    '<div class="wiz-intro">Язык ответа, перевод цитат, список языков, правила промпта, ' +
+    'служебные фразы отказа и кросс-языковой поиск. Всё сохраняется в <b>project.yaml</b> ' +
+    'и действует одинаково в панели, CLI и боте.</div>' +
+
+    '<div class="two">' +
+      `<label class="field"><span>Язык ответа по умолчанию</span><select id="lgMain">${langOptions(s.language)}</select></label>` +
+      '<label class="field"><span>Цитаты</span>' +
+        `<label class="chk"><input type="checkbox" id="lgQuotes" ${s.translate_citations ? 'checked' : ''}> ` +
+        'переводить цитаты на язык ответа</label>' +
+      '</label>' +
+    '</div>' +
+
+    '<div class="wiz-sub">Языки для выбора <span class="mini">код — 2–8 латинских букв, «auto» — язык вопроса</span></div>' +
+    `<div class="langs" id="lgLangs">${langRows}</div>` +
+    '<button class="btn tiny" id="lgAdd">+ язык</button>' +
+
+    '<details class="wiz-det"><summary>Правила промпта <span class="mini">текст, который уходит модели</span></summary>' +
+      promptFields + '</details>' +
+
+    '<details class="wiz-det"><summary>Служебные фразы отказа <span class="mini">пишет код, а не модель</span></summary>' +
+      '<div class="refgrid"><span class="hd"></span>' +
+      REFUSAL_FIELDS.map(([, title]) => `<span class="hd">${escapeHtml(title)}</span>`).join('') + '</div>' +
+      (refRows || '<div class="mini">языков нет</div>') +
+      '<div class="mini">Незаполненный язык получает английский вариант; все три поля строки ' +
+      'заполняются вместе.</div></details>' +
+
+    '<details class="wiz-det"><summary>Кросс-языковой поиск <span class="mini">перевод запроса на язык корпуса</span></summary>' +
+      `<label class="chk"><input type="checkbox" id="lgCrossOn" ${cross.enabled ? 'checked' : ''}> ` +
+      'искать запрос на другом языке через перевод</label>' +
+      '<div class="two">' +
+        `<label class="field"><span>Языки корпуса <span class="hint">через запятую</span></span>` +
+        `<input id="lgCrossLangs" value="${escapeHtml((cross.languages || []).join(', '))}"></label>` +
+        `<label class="field"><span>Целевой язык перевода</span><select id="lgCrossTarget">${langOptions(cross.target_lang)}</select></label>` +
+      '</div>' +
+      '<div class="two">' +
+        '<label class="field"><span>Применять к</span><select id="lgCrossApply">' +
+          `<option value="all" ${cross.apply_to !== 'definition' ? 'selected' : ''}>к любым запросам</option>` +
+          `<option value="definition" ${cross.apply_to === 'definition' ? 'selected' : ''}>только к запросам-определениям</option>` +
+        '</select></label>' +
+        `<label class="field"><span>Модель перевода <span class="hint">пусто — модель ответов</span></span>` +
+        `<input id="lgCrossModel" value="${escapeHtml(cross.model || '')}"></label>` +
+      '</div>' +
+      '<label class="field"><span>Промпт перевода <span class="hint">{target_language}, {text}</span></span>' +
+        `<textarea id="lgCrossPrompt" rows="3">${escapeHtml(cross.prompt || '')}</textarea></label>` +
+      '<label class="field"><span>Словарь терминов <span class="hint">по строке «термин = перевод»; срабатывает раньше модели</span></span>' +
+        `<textarea id="lgTerms" rows="3">${escapeHtml(terms)}</textarea></label>` +
+    '</details>';
+
+  nav('<button class="btn" id="lgSave">Сохранить</button>' +
+      '<button class="btn" id="lgReset" title="Перечитать из project.yaml">Отменить правки</button>');
+
+  const bindDel = (root) => root.querySelectorAll('[data-del]').forEach((b) => {
+    b.onclick = () => b.closest('.langrow').remove();
+  });
+  bindDel(body);
+  body.querySelector('#lgAdd').onclick = () => {
+    const row = document.createElement('div');
+    row.className = 'langrow';
+    row.innerHTML = '<input class="code" placeholder="en" aria-label="код языка">' +
+      '<input class="label" placeholder="английский" aria-label="название языка">' +
+      '<button class="btn tiny ghost" data-del title="Удалить язык">×</button>';
+    body.querySelector('#lgLangs').appendChild(row);
+    bindDel(row);
+    row.querySelector('.code').focus();
+  };
+  wiz.overlay.querySelector('#lgReset').onclick = () => drawLanguage();
+  wiz.overlay.querySelector('#lgSave').onclick = () => saveLanguage();
+}
+
+function readLanguage() {
+  const body = wiz.overlay.querySelector('#wizBody');
+  const languages = Array.from(body.querySelectorAll('#lgLangs .langrow')).map((row) => ({
+    code: row.querySelector('.code').value.trim(),
+    label: row.querySelector('.label').value.trim()
+  })).filter((x) => x.code || x.label);
+
+  const prompt = {};
+  PROMPT_FIELDS.forEach(([key]) => {
+    prompt[key] = body.querySelector(`[data-prompt="${key}"]`).value.trim();
+  });
+
+  const refusal = {};
+  body.querySelectorAll('[data-ref]').forEach((row) => {
+    refusal[row.dataset.ref] = {};
+    REFUSAL_FIELDS.forEach(([key]) => {
+      refusal[row.dataset.ref][key] = row.querySelector(`[data-phrase="${key}"]`).value.trim();
+    });
+  });
+
+  const termMap = {};
+  body.querySelector('#lgTerms').value.split('\n').forEach((line) => {
+    const i = line.indexOf('=');
+    if (i > 0) termMap[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  });
+
+  return {
+    language: body.querySelector('#lgMain').value,
+    translate_citations: body.querySelector('#lgQuotes').checked,
+    languages,
+    prompt,
+    refusal,
+    cross_language: {
+      enabled: body.querySelector('#lgCrossOn').checked,
+      languages: body.querySelector('#lgCrossLangs').value.split(/[,;\s]+/).filter(Boolean),
+      target_lang: body.querySelector('#lgCrossTarget').value,
+      apply_to: body.querySelector('#lgCrossApply').value,
+      model: body.querySelector('#lgCrossModel').value.trim(),
+      prompt: body.querySelector('#lgCrossPrompt').value.trim(),
+      term_map: termMap
+    }
+  };
+}
+
+async function saveLanguage() {
+  if (!wiz) return;
+  const payload = readLanguage();
+  if (!payload.languages.length) { toast('список языков пуст'); return; }
+  const bad = Object.entries(payload.refusal).filter(([, v]) => {
+    const filled = REFUSAL_FIELDS.filter(([key]) => v[key]).length;
+    return filled > 0 && filled < REFUSAL_FIELDS.length;
+  });
+  if (bad.length) {
+    toast('фразы отказа: заполните все три поля или ни одного — ' + bad.map(([c]) => c).join(', '));
+    return;
+  }
+  payload.refusal = Object.fromEntries(Object.entries(payload.refusal)
+    .filter(([, v]) => REFUSAL_FIELDS.every(([key]) => v[key])));
+  try {
+    wiz.lang = await api('/api/settings/language', { method: 'POST', body: JSON.stringify(payload) });
+    renderLanguage();
+    toast('языковые настройки сохранены в project.yaml');
+    // быстрые контролы в строке фильтров должны увидеть новый набор языков
+    document.dispatchEvent(new CustomEvent('kb:language-changed'));
+  } catch (e) {
+    toast(e.message || 'не удалось сохранить языковые настройки');
+  }
 }
 
 // ------------------------------------------------------------------ запуск

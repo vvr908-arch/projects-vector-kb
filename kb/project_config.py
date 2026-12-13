@@ -58,6 +58,35 @@ DEFAULTS: dict = {
             "en": "английский",
             "auto": "как в вопросе",
         },
+        # Текст правил — тоже настройка, а не константа кода: формулировки языка
+        # ответа и цитат правятся в панели. Плейсхолдеры: {language}, {code}, {target}.
+        "prompt": {
+            "language": ("Пиши ответ на языке: {language} ({code}). Коды ФР/ФТ/ЧТЗ, номера, "
+                         "даты, формулы и точные наименования объектов переписывай как в "
+                         "источнике и не переводи. Кратко, без вступлений; до 12 строк, "
+                         "если не просят подробнее."),
+            "language_auto": ("Пиши на языке вопроса; если он неочевиден — по-русски. Кратко, "
+                              "без вступлений; до 12 строк, если не просят подробнее."),
+            "quote_on": ("Каждую дословную цитату из фрагмента переводи на {target}: сначала "
+                         "перевод в кавычках, затем оригинал в скобках. Коды ФР/ФТ/ЧТЗ, "
+                         "номера, даты, формулы и наименования объектов не переводи."),
+            "quote_off": ("Цитаты из фрагментов приводи дословно на языке оригинала и не "
+                          "переводи их; перевод уместен только по прямой просьбе."),
+        },
+        # Служебные фразы отказа пишет код, а не модель: язык берётся по коду синтеза,
+        # неизвестный язык — `en` (нейтральнее), затем ru.
+        "refusal": {
+            "ru": {
+                "no_answer": "В доступных материалах ответа нет.",
+                "no_answer_empty": "В доступных материалах ответа нет: поиск не нашёл релевантных фрагментов.",
+                "no_answer_document": "В материалах по этому документу описания нет.",
+            },
+            "en": {
+                "no_answer": "No answer in the available materials.",
+                "no_answer_empty": "No answer in the available materials: the search found no relevant fragments.",
+                "no_answer_document": "The materials for this document do not describe it.",
+            },
+        },
     },
     "search": {
         "rrf_k": 60,
@@ -319,6 +348,125 @@ def set_value(dotted: str, value: Any) -> dict:
     os.replace(tmp, path)
     _load_cached.cache_clear()
     return load()
+
+
+def _block_lines(key: str, value: dict) -> list[str]:
+    """YAML-строки подблока: ключ на уровне секции (2), содержимое — глубже (4+)."""
+    if not value:
+        return [f"  {key}: {{}}"]
+    import yaml
+
+    class _Dumper(yaml.SafeDumper):
+        """Списки скаляров — в потоке (`[en, ru]`), словари — блоками.
+
+        `safe_dump` умеет либо всё блоком (список уезжает на отдельные строки
+        без отступа), либо всё потоком (весь блок одной длинной строкой).
+        Профиль читают люди, поэтому нужен ровно этот компромисс.
+        """
+
+    def _represent_list(dumper, data):
+        flow = all(not isinstance(x, (dict, list)) for x in data) and len(data) <= 8
+        return dumper.represent_sequence("tag:yaml.org,2002:seq", data,
+                                         flow_style=bool(flow))
+
+    _Dumper.add_representer(list, _represent_list)
+    dumped = yaml.dump(value, Dumper=_Dumper, allow_unicode=True, sort_keys=False,
+                       default_flow_style=False, width=10 ** 6)
+    # дамп даёт корневые пары без отступа: сдвигаем их на 4, чтобы они оказались
+    # вложенными в ключ на уровне 2, а более глубокие уровни сохранили структуру
+    body = [("    " + line) if line.strip() else "" for line in dumped.rstrip("\n").splitlines()]
+    return [f"  {key}:"] + body
+
+
+def _replace_block(lines: list[str], section: str, key: str, value: dict) -> None:
+    """Заменить (или дописать) подблок `section → key` в списке строк файла."""
+    block = _block_lines(key, value)
+    head = re.compile(rf"^{re.escape(section)}\s*:\s*(#.*)?$")
+    sec_start = next((i for i, line in enumerate(lines) if head.match(line)), None)
+    if sec_start is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ["", f"{section}:"] + block
+        return
+
+    # границы секции: до первой строки без отступа, кроме пустых и комментариев
+    sec_end = len(lines)
+    for i in range(sec_start + 1, len(lines)):
+        line = lines[i]
+        if line.strip() and not line[:1].isspace() and not line.lstrip().startswith("#"):
+            sec_end = i
+            break
+
+    item = re.compile(rf"^(\s+){re.escape(key)}\s*:")
+    start = next((i for i in range(sec_start + 1, sec_end) if item.match(lines[i])), None)
+    if start is None:
+        # дописать последним в секции: после последней непустой строки с отступом
+        last = sec_start
+        for i in range(sec_start + 1, sec_end):
+            if lines[i].strip() and lines[i][:1].isspace():
+                last = i
+        lines[last + 1:last + 1] = block
+        return
+
+    indent = len(item.match(lines[start]).group(1))
+    end, last = start + 1, start
+    while end < sec_end:
+        line = lines[end]
+        if line.strip():
+            cur = len(line) - len(line.lstrip())
+            if cur <= indent:
+                break
+            last = end
+        end += 1
+    # пустые строки в хвосте блока — уже разделитель, их не съедаем
+    lines[start:last + 1] = block
+
+
+def set_blocks(items: list[tuple[str, str, dict]]) -> dict:
+    """Записать несколько подблоков профиля одной записью файла.
+
+    `set_value` правит одну строку, а здесь нужны целые подблоки: список языков,
+    шаблоны промпта, фразы отказа, настройки кросс-языка. Комментарии вне блоков
+    остаются на месте — профиль документирован построчно, и `yaml.safe_dump`
+    всего файла их бы стёр.
+    """
+    path = config_path()
+    if path is None:
+        raise RuntimeError("профиль проекта не найден: нет project.yaml")
+    for section, key, value in items:
+        if not isinstance(value, dict):
+            raise ValueError(f"{section}.{key}: ожидается словарь")
+
+    if path.suffix.lower() == ".json":
+        data = _read_yaml_or_json(path)
+        for section, key, value in items:
+            node = data
+            for part in section.split("."):
+                node = node.setdefault(part, {})
+                if not isinstance(node, dict):
+                    raise RuntimeError(f"{path.name}: «{part}» — не словарь")
+            node[key] = value
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8")
+        _load_cached.cache_clear()
+        return load()
+
+    raw = path.read_bytes()
+    crlf = b"\r\n" in raw
+    lines = raw.decode("utf-8").splitlines()
+    for section, key, value in items:
+        _replace_block(lines, section, key, value)
+    text = "\r\n".join(lines) + ("\r\n" if crlf else "\n")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="")
+    os.replace(tmp, path)
+    _load_cached.cache_clear()
+    return load()
+
+
+def set_block(section: str, key: str, value: dict) -> dict:
+    """Один подблок: обёртка над `set_blocks`."""
+    return set_blocks([(section, key, value)])
 
 
 def source(name: str) -> dict:

@@ -553,6 +553,33 @@
   .wiz-next{font-size:11.5px;color:var(--muted);line-height:1.6;padding-left:16px}
   .wiz-next li{margin-bottom:3px}
 
+  /* ---------- шаг «Языки»: список языков, промпт, фразы, кросс-язык ---------- */
+  .wiz-sub{font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted2);
+           font-weight:600;margin:10px 0 5px}
+  .langs{display:flex;flex-direction:column;gap:4px;margin-bottom:5px}
+  .langrow{display:grid;grid-template-columns:96px minmax(0,1fr) 24px;gap:6px;align-items:center}
+  .langrow input{height:26px;border:1px solid var(--line2);border-radius:4px;background:var(--panel2);
+                 color:var(--text);font:inherit;font-size:11px;padding:0 7px;min-width:0}
+  .langrow input:focus{outline:none;border-color:var(--accent)}
+  .langrow .code{font-family:var(--mono);text-align:center}
+  .chk{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text);height:27px;
+       cursor:pointer;user-select:none}
+  .chk input{accent-color:var(--accent);margin:0}
+  .wiz-det{margin-top:9px;border:1px solid var(--line2);border-radius:6px;padding:6px 8px;
+           background:var(--panel2)}
+  .wiz-det > summary{cursor:pointer;font-size:11.5px;font-weight:600;color:var(--text);
+                     list-style:none;display:flex;gap:6px;align-items:baseline}
+  .wiz-det > summary::before{content:'▸';color:var(--muted2);font-size:10px}
+  .wiz-det[open] > summary::before{content:'▾'}
+  .wiz-det[open] > summary{margin-bottom:7px}
+  .refgrid{display:grid;grid-template-columns:44px minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);
+           gap:5px;align-items:center;margin-bottom:3px}
+  .refgrid .hd{font-size:9px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted2);
+               overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .refgrid input{height:26px;border:1px solid var(--line2);border-radius:4px;background:var(--panel);
+                 color:var(--text);font:inherit;font-size:10.5px;padding:0 6px;min-width:0}
+  .refgrid input:focus{outline:none;border-color:var(--accent)}
+
   /* ---------- фильтр по подчинённым (чаты ТГ, разделы и реестры Confluence) ---------- */
   .subwrap{position:relative;display:inline-flex}
   .subwrap .ico{color:var(--accent);font-size:11px}

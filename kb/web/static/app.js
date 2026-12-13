@@ -660,6 +660,8 @@ async function boot() {
   applyMode('frags', { rerun: false });
   // режим меняет состав подписи «выбрано» (язык синтеза — только в «Синтезе»)
   document.addEventListener('kb:mode-changed', () => syncScope());
+  // языковые настройки поправили в форме мастера: обновить быстрые контролы
+  document.addEventListener('kb:language-changed', () => { loadSynthSettings().catch(() => {}); });
   // после любого изменения индекса (ингест, сборка, удаление источника) агрегаты
   // и панель источников перечитываются сами
   document.addEventListener('kb:index-updated', () => {
