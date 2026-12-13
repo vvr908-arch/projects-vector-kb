@@ -368,7 +368,7 @@ def run(question: str, *, k: int | None = None, source=None, chtz=None, fr=None,
         lang: str | None = None, translate_quotes: bool | None = None,
         model: str | None = None, max_subqueries: int | None = None,
         plan: dict | None = None, plan_only: bool = False,
-        synth_hint: str | None = None, emit=None) -> dict:
+        synth_hint: str | None = None, emit=None, docs=None) -> dict:
     """Провести исследование вопроса по базе.
 
     `emit(name, payload)` получает события для интерфейсов: `stage` (plan/search/
@@ -410,7 +410,8 @@ def run(question: str, *, k: int | None = None, source=None, chtz=None, fr=None,
     filters = _filters(source=source, chtz=chtz, fr=fr, date_from=date_from,
                        date_to=date_to, project=project, author=author,
                        has_attachments=has_attachments, doc_id=doc_id,
-                       section=section, under=under, author_role=author_role)
+                       section=section, under=under, author_role=author_role,
+                       docs=docs)
     usage = _merge_usage({}, plan.get("usage"))
 
     send("stage", {"stage": "search"})

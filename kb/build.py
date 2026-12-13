@@ -797,6 +797,15 @@ def _build_locked(verbose: bool = True) -> dict:
             print(f"  ручных меток проекта применено к {applied} фрагментам")
     except Exception:                     # noqa: BLE001 — метки не должны ронять сборку
         pass
+    # ручные названия документов — та же логика: сборка пишет doc_title из данных,
+    # и правка в панели иначе живёт до первой пересборки
+    try:
+        from . import doc_titles as _dt
+        renamed = _dt.apply(con)
+        if verbose and renamed:
+            print(f"  ручных названий документов применено к {renamed} фрагментам")
+    except Exception:                     # noqa: BLE001
+        pass
     con.close()
     if verbose:
         print(f"  готово за {elapsed} с: {result['chunks']} чанков, "

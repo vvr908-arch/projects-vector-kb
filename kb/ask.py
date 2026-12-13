@@ -180,7 +180,7 @@ def group_hits(hits: list[dict], limit: int = 1400, question: str = "") -> list[
             label += f" · {g['n']} фрагм."
         g["label"] = label
     _attach_links(groups)
-    _expand_context(groups, term=_theme_term(question, hits))
+    _expand_context(groups, term=_theme_term(question, hits), limit=limit)
     return groups
 
 
@@ -277,21 +277,122 @@ def _related(groups: list[dict], question: str, limit: int = 3) -> list[dict]:
     return result
 
 
+def _section_keys(con, ids: list[int]) -> list[tuple[str, str]]:
+    """Разделы найденных фрагментов: [(поле, значение)] — `section`, иначе `sheet`.
+
+    Ключ раздела, а не «соседние ±2 фрагмента»: таблица, пояснение к ней и следующий
+    шаг методики лежат в одном разделе, и для анализа нужен он целиком.
+    """
+    clean = [int(i) for i in ids if i is not None]
+    if not clean:
+        return []
+    marks = ",".join("?" * len(clean))
+    rows = con.execute(
+        f"""SELECT DISTINCT IFNULL(json_extract(meta_json,'$.section'),'') section,
+                           IFNULL(json_extract(meta_json,'$.sheet'),'') sheet
+              FROM chunks WHERE id IN ({marks})""", clean).fetchall()
+    out: list[tuple[str, str]] = []
+    for r in rows:
+        section = (r["section"] or "").strip()
+        sheet = (r["sheet"] or "").strip()
+        if section and ("section", section) not in out:
+            out.append(("section", section))
+        elif not section and sheet and ("sheet", sheet) not in out:
+            out.append(("sheet", sheet))
+    return out
+
+
+def _expand_sections(con, g: dict, have: set, limit: int,
+                     budget: int | None = None) -> int:
+    """Добрать все фрагменты разделов, в которых нашлись фрагменты группы.
+
+    Возвращает число добавленных кусков. Потолки — из профиля (`search.expand_section`,
+    `section_max_chunks`, `section_max_chars`): у главы PDF бывает 400 фрагментов,
+    и без предела контекст модели переполняется. `budget` — остаток общего контекста
+    синтеза (`search.synth_context_max_chars`): разделов в выдаче несколько.
+    """
+    first = g["first"]
+    doc_id = first.get("doc_id")
+    if not doc_id or first.get("source") in ("chat", "meeting", "email"):
+        return 0
+    keys = _section_keys(con, list(g.get("ids") or []))
+    added = 0
+    budget = int(config.SECTION_MAX_CHARS) if budget is None else int(budget)
+    if budget <= 0:
+        return 0
+    if not keys:
+        # раздела нет (плоский текст, чат-выгрузка): берём документ целиком, но только
+        # если он небольшой — иначе это книга на сотни фрагментов
+        total = con.execute("SELECT COUNT(*) FROM chunks WHERE source = ? AND doc_id = ?",
+                            (first.get("source"), doc_id)).fetchone()[0]
+        if total and total <= int(config.SECTION_MAX_CHUNKS):
+            keys = [(None, "")]
+    for field, value in keys:
+        if field:
+            where = ("source = ? AND doc_id = ? AND id != ?"
+                     f" AND IFNULL(json_extract(meta_json,'$.{field}'),'') = ?")
+            params = [first.get("source"), doc_id, first.get("id"), value]
+        else:
+            where = "source = ? AND doc_id = ? AND id != ?"
+            params = [first.get("source"), doc_id, first.get("id")]
+        rows = con.execute(
+            f"SELECT text FROM chunks WHERE {where} ORDER BY chunk_no, id",
+            params).fetchall()
+        total = len(rows)
+        for r in rows[:int(config.SECTION_MAX_CHUNKS)]:
+            text = (r["text"] or "").strip()
+            if not text or text in have:
+                continue
+            if len(text) > budget:
+                if budget < 200:
+                    break
+                text = text[:budget]
+            g["texts"].append(text[:limit])
+            have.add(text)
+            budget -= len(text)
+            added += 1
+            if budget <= 0:
+                break
+        if field and total > int(config.SECTION_MAX_CHUNKS):
+            # честно сказать в подписи, что раздел показан не целиком
+            note = (f" · раздел «{value}»: {min(total, int(config.SECTION_MAX_CHUNKS))}"
+                    f" из {total} фрагм.")
+            if note not in (g.get("label") or ""):
+                g["label"] = (g.get("label") or "") + note
+    if added:
+        # видно, что в контекст ушёл весь раздел, а не два соседних куска
+        g["label"] = (g.get("label") or "") + f" · в контексте {len(g['texts'])} фрагм."
+    return added
+
+
 def _expand_context(groups: list[dict], span: int = 2, per_group: int = 2,
-                    term: str | None = None) -> None:
-    """Добирает соседние фрагменты документа: таблица и пояснение к ней обычно рядом."""
+                    term: str | None = None, limit: int = 1400) -> None:
+    """Добирает соседние фрагменты документа: таблица и пояснение к ней обычно рядом.
+
+    Сначала — раздел целиком (`config.EXPAND_SECTION`): при анализе двух соседних
+    кусков не хватало. Если раздела нет и документ небольшой, берётся весь документ;
+    дальше — прежнее поведение (окно ±`span` и поиск формулы).
+    """
     from . import store
     try:
         con = store.connect()
     except Exception:
         return
     try:
+        # остаток общего контекста: раздел целиком нужен, но не за счёт остальных
+        # документов выдачи — иначе один «жирный» раздел съедает промпт целиком
+        used = sum(len(t) for g in groups for t in g.get("texts") or [])
+        left = max(0, int(config.SECTION_TOTAL_CHARS) - used)
         for g in groups:
             first = g["first"]
             if first.get("source") in ("chat", "meeting", "email") or not first.get("doc_id"):
                 continue
             have = set(g["texts"])
             added = 0
+            if config.EXPAND_SECTION and left > 0:
+                before = sum(len(t) for t in g["texts"])
+                _expand_sections(con, g, have, limit, budget=left)
+                left -= sum(len(t) for t in g["texts"]) - before
             if len(g["texts"]) < per_group + 1:
                 base = first.get("chunk_no") or 0
                 rows = con.execute(

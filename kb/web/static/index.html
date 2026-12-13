@@ -120,6 +120,27 @@
               </div>
             </div>
           </span>
+          <!-- Отбор по конкретным документам: список набирается в дереве (кнопка ◻
+               в строке документа), здесь — сводка, поиск по отбору и снятие. -->
+          <span class="subwrap">
+            <button class="btn tiny ghost" id="docBtn" aria-haspopup="dialog" aria-expanded="false"
+                    title="Искать только по выбранным документам: добавьте их из дерева кнопкой ◻">
+              <span class="ico">◻</span> <span id="docLabel">все документы</span>
+            </button>
+            <div class="popover hidden" id="docPop" role="dialog" aria-label="Документы в отборе">
+              <div class="pop-head">
+                <input class="inp" id="docQ" placeholder="найти документ в отборе…" autocomplete="off">
+                <button class="btn tiny ghost" id="docClear" title="Снять отбор документов">снять</button>
+                <button class="pop-close" id="docClose" title="Закрыть (Esc)" aria-label="Закрыть">✕</button>
+              </div>
+              <div class="pop-list" id="docList"><div class="loading">читаю отбор…</div></div>
+              <div class="pop-foot">
+                <span id="docCount">ничего не выбрано</span>
+                <button class="btn tiny" id="docApply">готово</button>
+              </div>
+            </div>
+          </span>
+          <span class="chipsel docs" id="docChips"></span>
           <input class="inp" id="authorInp" list="authorList" placeholder="участник / отправитель"
                  autocomplete="off" title="Фильтр по автору сообщения: имя из списка или часть имени">
           <select class="sel" id="roleSel"

@@ -89,12 +89,50 @@ def _under_clause(under) -> tuple[str, list]:
     return "(" + " OR ".join(parts) + ")", ps
 
 
+def _docs_clause(docs) -> tuple[str, list]:
+    """Предикат «только эти документы»: `источник\\x1fключ_документа`.
+
+    Ключ — как у узла дерева (`service.locate`): у книг ПМИ/Excel — `meta.file`,
+    у почты — цепочка писем, у остальных — `doc_id`. Значения объединяются по ИЛИ
+    (выбрано несколько документов), внутри одного источника — через `IN`, чтобы
+    `source` не повторялся в каждом слагаемом: на 62 тыс. фрагментов это заметно.
+    """
+    from .doc_titles import key_expr
+
+    items = [d for d in (docs if isinstance(docs, (list, tuple, set)) else [docs])
+             if d and str(d).strip()]
+    groups: dict[str, list[str]] = {}
+    for item in items:
+        source, _, key = str(item).partition("\x1f")
+        if not key:                       # пришёл голый ключ без источника
+            source, key = "", str(item)
+        key = key.strip()
+        if key:
+            groups.setdefault(source.strip(), []).append(key)
+    parts, ps = [], []
+    for source, keys in groups.items():
+        marks = ",".join("?" * len(keys))
+        expr = key_expr(source)
+        if source in ("email", "email_thread"):
+            parts.append(f"(source IN ('email','email_thread') AND {expr} IN ({marks}))")
+            ps += keys
+        elif source:
+            parts.append(f"(source = ? AND {expr} IN ({marks}))")
+            ps += [source, *keys]
+        else:
+            parts.append(f"({expr} IN ({marks}))")
+            ps += keys
+    if not parts:
+        return "", []
+    return "(" + " OR ".join(parts) + ")", ps
+
+
 def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
                 origin=None, author=None, doc_id=None, codes=None,
                 lemma_like=None, folder=None, project=None,
                 date_from=None, date_to=None, has_attachments=None,
                 space=None, section=None, under=None,
-                author_role=None) -> list[int] | None:
+                author_role=None, docs=None) -> list[int] | None:
     where, params = [], []
     # Исключённые (устаревшие, с ошибками) источники, файлы и фрагменты не отдаём НИКОГДА
     # и ни при каких фильтрах: это не пользовательский отбор, а состояние базы.
@@ -128,6 +166,12 @@ def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
         pred, ups = _under_clause(under)
         if pred:
             where.append(pred); params += ups
+    if docs:
+        # отбор по конкретным документам (из дерева панели) — отдельно от источников:
+        # «весь корпус» + «три документа» это разные вопросы к базе
+        pred, dps = _docs_clause(docs)
+        if pred:
+            where.append(pred); params += dps
     if chtz:
         where.append("chtz = ?"); params.append(chtz.upper())
     if bp:
@@ -598,7 +642,8 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
                  q_lemma_raw: str | None = None, has_attachments=None,
                  q_original: str | None = None, space=None, section=None,
                  under=None, author_role: str | None = None,
-                 deep: int | None = None, definition_term: str | None = None) -> list[dict]:
+                 docs=None, deep: int | None = None,
+                 definition_term: str | None = None) -> list[dict]:
     import time as _t
     _TID = _trace_id()          # KB_TRACE_ID=<id> — печатать путь фрагмента по этапам
     t_start = _t.perf_counter()
@@ -608,7 +653,7 @@ def _hybrid_once(con, query: str, k: int, *, source, chtz, bp, ft, fr, origin,
     allowed = _filter_ids(con, source, chtz, bp, ft, fr, origin, author, doc_id, codes,
                           lemma_like, folder, project, date_from, date_to, has_attachments,
                           space=space, section=section, under=under,
-                          author_role=author_role)
+                          author_role=author_role, docs=docs)
     _mark("filter")
     allowed_set = set(allowed) if allowed is not None else None
     if allowed_set is not None and not allowed_set:
@@ -1420,7 +1465,7 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
            folder=None, project=None, threshold: float = config.COS_THRESHOLD,
            respect_codes: bool = True, date_from=None, date_to=None,
            has_attachments=None, space=None, section=None, under=None,
-           author_role: str | None = None, deep: int | None = None,
+           docs=None, author_role: str | None = None, deep: int | None = None,
            wider: bool = False, definition: bool | None = None) -> list[dict]:
     _TID = _trace_id()          # KB_TRACE_ID=<id> — печатать путь фрагмента по этапам
     con = store.connect()
@@ -1461,7 +1506,7 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
         # спрашивает «в каком ЧТЗ это описано», а не «какой фрагмент». Иначе 3 чанка ШЛГ01
         # (1413/1411/1408) и 4 чанка ФДС05 вытесняли МВА06 из top-k целиком.
         # Исключение — явный фильтр по ЧТЗ/документу: там цель прочитать всё в одном ЧТЗ.
-        dedupe_chtz = not (chtz or doc_id)
+        dedupe_chtz = not (chtz or doc_id or docs)
         # при явном коде/документе берём больше фрагментов из одного источника.
         # Отбор по чату — особый случай: у чата doc_id и есть «документ», поэтому лимит
         # «4 на документ» отдавал максимум 4 фрагмента на весь чат вместо k.
@@ -1470,7 +1515,7 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
         if chat_scope:
             per_doc = max(k, 8)
         else:
-            per_doc = 6 if (codes or doc_id or chtz) else 4
+            per_doc = 6 if (codes or doc_id or chtz or docs) else 4
         params = {"source": source, "chtz": chtz, "bp": bp, "ft": ft, "fr": fr,
                   "origin": origin, "author": author, "doc_id": doc_id,
                   "author_role": author_role,
@@ -1478,7 +1523,7 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
                   "threshold": thr, "per_doc_limit": per_doc,
                   "date_from": date_from, "date_to": date_to,
                   "dedupe_chtz": dedupe_chtz, "space": space, "section": section,
-                  "under": under,
+                  "under": under, "docs": docs,
                   "q_lemma_raw": q_lemma_raw, "q_original": q_original,
                   "has_attachments": has_attachments, "deep": deep,
                   "definition_term": definition_term}

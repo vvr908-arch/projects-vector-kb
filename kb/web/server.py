@@ -246,6 +246,8 @@ class Handler(BaseHTTPRequestHandler):
             "section": (qs.get("section") or [None])[0],
             # единый фильтр «подчинённые»: несколько значений chat:/section:/doc:/file:
             "under": qs.get("under") or None,
+            # отбор по конкретным документам дерева: «источник\x1fключ документа»
+            "docs": qs.get("docs") or None,
         }
 
     def do_GET(self) -> None:                      # noqa: N802
@@ -304,7 +306,8 @@ class Handler(BaseHTTPRequestHandler):
                     order=(qs.get("order") or ["asc"])[0],
                     limit=int((qs.get("limit") or ["50"])[0]),
                     offset=int((qs.get("offset") or ["0"])[0]),
-                    under=qs.get("under") or None))
+                    under=qs.get("under") or None,
+                    docs=qs.get("docs") or None))
             elif path == "/api/chunk":
                 data = service.chunk(int((qs.get("id") or ["0"])[0]))
                 self._ok(data) if data else self._err("фрагмент не найден", 404)
@@ -516,6 +519,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sources":
             self._ok({"item": source_registry.create(body)})
             return True
+        if path == "/api/docs/rename":
+            # ручное название документа: пустое title — вернуть автоматическое
+            self._ok(service.rename_doc(
+                str(body.get("source") or ""), str(body.get("doc_id") or ""),
+                str(body.get("title") or ""),
+                restore=(str(body.get("restore")) if body.get("restore") else None)))
+            return True
         if path in ("/api/exclusions", "/api/exclusions/remove"):
             con = store.connect()
             try:
@@ -644,7 +654,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- синтез потоком
     _FIND_KEYS = ("sources", "chtz", "fr", "date_from", "date_to", "project", "author",
-                  "has_att", "doc_id", "section", "under", "author_role")
+                  "has_att", "doc_id", "section", "under", "author_role", "docs")
 
     def _ask_stream(self, qs) -> None:
         """SSE: stage(search) → hits → stage(synth) → answer → done.

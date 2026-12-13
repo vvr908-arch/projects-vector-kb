@@ -695,6 +695,31 @@
   .node.shown>.line .nm{color:var(--accent)}
   .node.shown>.line .nm::after{content:' · включён';font-size:9px;color:var(--muted2);text-decoration:none}
 
+  /* отбор по документам: кнопка в строке дерева и отметка выбранного документа.
+     Кнопка видна ВСЕГДА (приглушённо): это основной способ набрать отбор, и скрытая
+     до наведения кнопка на сорока строках читается как «функции нет». */
+  .fbtn,.rbtn{flex:0 0 auto;border:none;background:none;cursor:pointer;color:var(--muted2);
+              font-size:10px;line-height:1.2;padding:0 3px;border-radius:3px}
+  .fbtn{opacity:.4}
+  .fbtn:hover,.rbtn:hover{background:var(--panel3);color:var(--text);opacity:1}
+  .fbtn.on{opacity:1;color:var(--accent)}
+  .rbtn{opacity:0;transition:opacity .12s}
+  .line:hover .rbtn{opacity:.75}
+  .node.docpick>.line{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
+  .node.docpick>.line .fbtn{opacity:1;color:var(--accent)}
+
+  /* плашки отобранных документов — в строке фильтров, одной линией */
+  .chipsel.docs{max-height:22px;overflow:hidden;flex-wrap:nowrap;margin-left:2px}
+
+  /* список отбора документов в поповере */
+  .pop-row.docrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pop-row.docrow .cnt{flex:0 0 auto;max-width:38%;overflow:hidden;text-overflow:ellipsis;
+                       white-space:nowrap;text-align:right}
+  .docx{border:none;background:none;cursor:pointer;color:var(--muted2);font-size:12px;
+        padding:0 4px;border-radius:3px;line-height:1.2}
+  .docx:hover{background:var(--panel3);color:var(--text)}
+  .dialog.narrow{width:min(560px,94vw)}
+
   /* ручная метка проекта в карточке фрагмента */
   .projbox{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:4px 7px 6px;font-size:10px}
   .projbox .mini{color:var(--muted2)}

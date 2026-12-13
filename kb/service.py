@@ -23,7 +23,9 @@ import time
 from collections import OrderedDict
 
 from . import ask as ask_mod
-from . import config, embed, links, projects, ref_links, research as research_mod, search, store
+from . import config, doc_titles, embed, links, projects, ref_links, store
+from . import research as research_mod
+from . import search
 
 SNIPPET_CHARS = 320
 SECTION_NONE = "__none__"   # спецзначение: фрагменты Confluence без раздела
@@ -263,6 +265,67 @@ def reset_cache() -> None:
     with _cache_lock:
         _search_cache.clear()
         _tree_cache.clear()
+        _DOC_TITLES.update(at=0.0, map={})
+
+
+# ------------------------------------------------------- ручные названия документов
+
+_DOC_TITLES: dict = {"at": 0.0, "map": {}}
+
+
+def doc_title_map() -> dict[tuple[str, str], str]:
+    """(источник, ключ документа) → ручное название. Таблица крошечная, кэш на 5 с.
+
+    Читается на каждый показ дерева: в списке документов почты 4 591 строка, и
+    подставлять названия надо ДО поиска по дереву — иначе документ, переименованный
+    из «RE: RE: счёт», по новому имени в дереве не находится.
+    """
+    import time as _t
+    now = _t.time()
+    if _DOC_TITLES["map"] and now - float(_DOC_TITLES["at"] or 0) < 5:
+        return _DOC_TITLES["map"]
+    con = store.connect()
+    try:
+        mapping = doc_titles.titles_map(con)
+    finally:
+        con.close()
+    _DOC_TITLES.update(at=now, map=mapping)
+    return mapping
+
+
+def _with_doc_titles(docs: list[dict], source: str) -> list[dict]:
+    """Подставить ручные названия документов и пометить их (`renamed`)."""
+    mapping = doc_title_map()
+    if not mapping or not docs:
+        return docs
+    out = []
+    changed = False
+    for d in docs:
+        src = str(d.get("source") or source)
+        title = mapping.get((src, str(d.get("doc_id"))))
+        if title is None:
+            out.append(d)
+            continue
+        if d.get("renamed") and d.get("title") == title:
+            out.append(d)              # уже помечен: второй раз копию не делаем
+            continue
+        out.append({**d, "title": title, "renamed": True})
+        changed = True
+    return out if changed else docs
+
+
+def rename_doc(source: str, doc_id: str, title: str, restore: str | None = None) -> dict:
+    """Переименовать документ (пустое `title` — вернуть автоматическое имя)."""
+    con = store.connect()
+    try:
+        if str(title or "").strip():
+            out = doc_titles.set_title(con, source, doc_id, title)
+        else:
+            out = doc_titles.reset_title(con, source, doc_id, restore=restore)
+    finally:
+        con.close()
+    reset_cache()
+    return out
 
 
 # После пересборки индекса старые ответы (и особенно закэшированные ПУСТЫЕ ответы
@@ -684,6 +747,9 @@ def authors() -> list[dict]:
 def _page_docs(docs: list[dict], source: str, query: str, limit: int, offset: int,
                doc_id: str | None) -> dict:
     """Страница документов из готового списка (кэш) — общая для всех источников."""
+    # ручные названия — ДО поиска по дереву и до среза страницы: переименованный
+    # документ должен находиться по новому имени, а не только показываться с ним
+    docs = _with_doc_titles(docs, source)
     q = (query or "").strip().lower()
     if q:
         docs = [d for d in docs
@@ -966,7 +1032,8 @@ def _apply_project(docs: list[dict], allowed: dict[str, int] | None) -> list[dic
 # Excel и «Мастер-файла» doc_id — ключ листа («xlsx:<хэш>»), лист лежит в meta.
 # Один список на три места (дерево, счётчики проекта, переход к фрагменту): разъедутся —
 # дерево покажет «документов нет» либо поиск отдаст «документ не найден в дереве».
-BOOK_SOURCES = ("pmi", "xlsx", "master")
+# Сам список живёт в `doc_titles`: по нему же применяются ручные названия документов.
+BOOK_SOURCES = doc_titles.BOOK_SOURCES
 
 
 def locate(chunk_id: int) -> dict | None:
@@ -1002,10 +1069,15 @@ def locate(chunk_id: int) -> dict | None:
         tree_source, doc_key = ":".join(src.split(":")[:2]), row["doc_id"]
     else:
         tree_source, doc_key = src, row["doc_id"]
+    # ручное название документа: ключ — как у узла дерева (почта живёт в двух корпусах,
+    # но цепочка у письма и у резюме одна)
+    notes = doc_title_map()
+    title = (notes.get(("email" if src in ("email", "email_thread") else src, str(doc_key)))
+             or row["doc_title"])
     return {
         "id": row["id"], "source": src, "tree_source": tree_source,
         "doc_id": doc_key, "chunk_no": row["chunk_no"], "page": row["page"],
-        "title": row["doc_title"], "file": row["file"], "sheet": row["sheet"],
+        "title": title, "file": row["file"], "sheet": row["sheet"],
         "section": (row["section"] or "").strip(),
         "date": (row["date"] or "")[:10],
     }
@@ -1287,7 +1359,7 @@ def _ensure_browse_index(con) -> None:
 
 def browse(source=None, query=None, date_from=None, date_to=None, author=None,
            chat=None, section=None, has_att=None, sort="date", order="asc",
-           limit=50, offset=0, under=None) -> dict:
+           limit=50, offset=0, under=None, docs=None) -> dict:
     """Плоский список фрагментов: «показать всё подряд по отбору», без ранжирования.
 
     Поиск отвечает «где встречается», а лента показывает «что лежит в базе»:
@@ -1363,6 +1435,14 @@ def browse(source=None, query=None, date_from=None, date_to=None, author=None,
             if pred:
                 where.append(pred)
                 params += ups
+        doc_items = [d for d in (docs if isinstance(docs, (list, tuple, set))
+                                 else [docs]) if d]
+        if doc_items:
+            # отбор по конкретным документам дерева: тот же предикат, что в поиске
+            pred, dps = search._docs_clause(doc_items)
+            if pred:
+                where.append(pred)
+                params += dps
         if has_att is not None:
             if isinstance(has_att, str):
                 has_att = has_att.lower() in ("1", "true", "on", "yes")
@@ -1557,21 +1637,21 @@ def hits_payload(hits: list[dict], query: str | None = None) -> list[dict]:
 def find_raw(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
              date_from=None, date_to=None, project=None, author=None,
              has_att=None, doc_id=None, section=None, under=None,
-             author_role: str | None = None) -> list[dict]:
+             author_role: str | None = None, docs=None) -> list[dict]:
     """Сырые фрагменты `search.hybrid` — нужны и для выдачи, и для синтеза."""
     return search.hybrid(query, k=k, source=sources, chtz=chtz, fr=fr,
                          date_from=date_from or None, date_to=date_to or None,
                          project=project, author=author or None,
                          has_attachments=has_att, doc_id=doc_id or None,
                          section=section or None, under=under,
-                         author_role=author_role)
+                         author_role=author_role, docs=docs)
 
 
 def find(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
          date_from=None, date_to=None, project=None, author=None,
          has_att=None, doc_id=None, section=None, under=None, raw: bool = False,
          author_role: str | None = None, limit: int | None = None, offset: int = 0,
-         wider: bool = False) -> dict:
+         wider: bool = False, docs=None) -> dict:
     """Гибридный поиск без модели. Кэш — по полному набору параметров.
 
     `limit`/`offset` — страница ленты («искать далее»): список ранжируется один раз с
@@ -1583,6 +1663,7 @@ def find(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
               "chtz": chtz, "fr": fr, "from": date_from, "to": date_to,
               "project": project, "author": author, "att": has_att, "doc": doc_id,
               "sec": section, "under": sorted(under or []), "role": author_role,
+              "docs": sorted(docs or []),
               "limit": page_limit, "offset": int(offset or 0), "wider": bool(wider)}
     key = "find:" + _search_key(params)
     cached = _cache_get(_search_cache, key)
@@ -1598,7 +1679,7 @@ def find(query: str, *, k: int = 6, sources=None, chtz=None, fr=None,
                                project=project, author=author or None,
                                has_attachments=has_att, doc_id=doc_id or None,
                                section=section or None, under=under,
-                               author_role=author_role)
+                               author_role=author_role, docs=docs)
     hits = info.pop("hits")
     con = store.connect()
     try:
@@ -1667,7 +1748,8 @@ def ask(question: str, *, k: int = 6, sources=None, chtz=None, fr=None,
         author=None, has_att=None, doc_id=None,
         section=None, under=None, author_role=None,
         limit: int | None = None, offset: int = 0, wider: bool = False,
-        lang: str | None = None, translate_quotes: bool | None = None) -> dict:
+        lang: str | None = None, translate_quotes: bool | None = None,
+        docs=None) -> dict:
     """Синтез ответа по найденным фрагментам.
 
     `limit`/`offset`/`wider`/`section`/`under`/`author_role` принимаются потому, что
@@ -1683,6 +1765,7 @@ def ask(question: str, *, k: int = 6, sources=None, chtz=None, fr=None,
               "project": project, "author": author, "att": has_att,
               "doc": doc_id, "section": section, "under": sorted(under or []),
               "role": author_role, "kind": "ask",
+              "docs": sorted(docs or []),
               "lang": lang or "", "tq": translate_quotes}
     key = "ask:" + _search_key(params)
     cached = _cache_get(_search_cache, key)
@@ -1694,7 +1777,7 @@ def ask(question: str, *, k: int = 6, sources=None, chtz=None, fr=None,
     raw = find_raw(question, k=k, sources=sources, chtz=chtz, fr=fr,
                    date_from=date_from, date_to=date_to, project=project,
                    author=author, has_att=has_att, doc_id=doc_id,
-                   section=section, under=under, author_role=author_role)
+                   section=section, under=under, author_role=author_role, docs=docs)
     out = synthesize(raw, question, model=model, lang=lang,
                      translate_quotes=translate_quotes)
     out["ms"] = round((time.perf_counter() - t0) * 1000)
@@ -1709,7 +1792,7 @@ def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr
              doc_id=None, section=None, under=None, author_role=None,
              model: str | None = None, max_subqueries: int | None = None,
              plan_only: bool = False, lang: str | None = None,
-             translate_quotes: bool | None = None, emit=None) -> dict:
+             translate_quotes: bool | None = None, emit=None, docs=None) -> dict:
     """Режим «исследование»: план → поиски по аспектам → синтез по разделам.
 
     `emit(name, payload)` получает события для SSE-потока. Фрагменты в кадре
@@ -1721,6 +1804,7 @@ def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr
               "project": project, "author": author, "att": has_att,
               "doc": doc_id, "section": section, "under": sorted(under or []),
               "role": author_role, "kind": "research", "plan_only": bool(plan_only),
+              "docs": sorted(docs or []),
               "mq": max_subqueries, "lang": lang or "", "tq": translate_quotes,
               "model": model or ""}
     key = "research:" + _search_key(params)
@@ -1761,7 +1845,7 @@ def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr
                            author_role=author_role, lang=lang,
                            translate_quotes=translate_quotes, model=model,
                            max_subqueries=max_subqueries, plan_only=plan_only,
-                           emit=relay)
+                           emit=relay, docs=docs)
     con = store.connect()
     try:
         payload_hits = [hit_payload(con, h, question) for h in raw.get("hits") or []]

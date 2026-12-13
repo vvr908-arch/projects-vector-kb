@@ -22,6 +22,7 @@ export const state = {
   chat: '',                 // doc_id выбранного чата Telegram ('' — все)
   section: '',              // путь раздела Confluence ('' — все разделы)
   under: new Set(),         // единый фильтр подчинённых: 'chat:<id>' | 'section:<путь>' | 'doc:<page_id>' | 'file:<doc_id>'
+  docs: new Map(),          // отбор по документам дерева: 'источникключ' → {source, docId, title}
   last: null,               // последний ответ: {query, hits, ask}
   highlight: '',            // текст активного поиска/фильтра — по нему подсвечиваются совпадения в чанке
   treeSource: null,         // раскрытый корпус в дереве
@@ -96,6 +97,34 @@ export const sourceShort = (s) => {
   if (customLabels.has(raw)) return customLabels.get(raw).toUpperCase().slice(0, 14);
   return SOURCE_SHORT[s] || raw.toUpperCase();
 };
+
+// ------------------------------------------------ отбор по конкретным документам
+// Документ задаётся парой «источник + ключ узла дерева»: у книг ПМИ/Excel ключ — файл,
+// у почты — цепочка писем, у остальных — doc_id. Пара нужна потому, что одинаковые
+// имена встречаются в разных корпусах. Разделитель — : в именах он не встречается,
+// а URLSearchParams кодирует его сам.
+export const DOC_SEP = '';
+export const docPickKey = (source, docId) =>
+  String(source || '') + DOC_SEP + String(docId == null ? '' : docId);
+export const docPicked = (source, docId) => state.docs.has(docPickKey(source, docId));
+export const docPickTitle = (key) => {
+  const it = state.docs.get(key);
+  return it ? (it.title || it.docId) : String(key).split(DOC_SEP).pop();
+};
+// Переключить документ в отборе. Возвращает true, если он ТЕПЕРЬ выбран.
+export function docPick(source, docId, title) {
+  const key = docPickKey(source, docId);
+  if (state.docs.has(key)) { state.docs.delete(key); return false; }
+  state.docs.set(key, { source: String(source || ''), docId: String(docId == null ? '' : docId),
+                        title: String(title || '') });
+  return true;
+}
+// Заголовок документа мог измениться (переименование) — обновляем подпись в отборе
+export function docRetitle(source, docId, title) {
+  const key = docPickKey(source, docId);
+  const it = state.docs.get(key);
+  if (it) state.docs.set(key, { ...it, title: String(title || '') });
+}
 
 export function el(tag, cls, text) {
   const n = document.createElement(tag);

@@ -1,5 +1,6 @@
 // Каркас страницы: тема, проект, источники, состояние индекса.
-import { $, api, qs, state, sourceLabel, sourceLeaf, sourceSort, nfmt, toast, ruDate, escapeHtml, el } from './util.js';
+import { $, api, qs, state, sourceLabel, sourceLeaf, sourceSort, nfmt, toast, ruDate,
+         escapeHtml, el } from './util.js';
 import { initChat, applyMode } from './chat.js';
 import { initTree, renderTreePanel, activateTab } from './tree.js';
 import { initSources, openSourceDialog, loadRegistry, refreshSources } from './sources.js';
@@ -402,6 +403,21 @@ function syncFieldVisibility() {
   }
   if (pruned) document.dispatchEvent(new CustomEvent('kb:under-pruned'));
 
+  // отбор документов живёт вместе со своим источником: снятый корпус должен унести
+  // и документы, иначе фильтр «все источники без X» + «документ из X» пересекается
+  // в пустое множество и выдача молча обнуляется
+  let docsPruned = false;
+  for (const [key, it] of Array.from(state.docs || new Map())) {
+    const src = String(it.source || '');
+    const keep = Array.from(state.selected).some((sel) => {
+      const s0 = String(sel);
+      if (!s0) return false;
+      return s0 === src || src.startsWith(s0 + ':') || s0.startsWith(src + ':');
+    });
+    if (!keep) { state.docs.delete(key); docsPruned = true; }
+  }
+  if (docsPruned) document.dispatchEvent(new CustomEvent('kb:docs-pruned'));
+
   const author = $('#authorInp');
   const role = $('#roleSel');
   if (author) {
@@ -478,6 +494,12 @@ function syncScope() {
     const label = state.section === '__none__' ? 'без раздела' : state.section;
     extra.push('раздел: ' + label);
   }
+  if (state.docs && state.docs.size) {
+    // в длинной сводке — первые два названия, остальное числом
+    const dn = Array.from(state.docs.values()).slice(0, 2).map((it) => it.title || it.docId);
+    extra.push('документы: ' + dn.join(', ') +
+      (state.docs.size > 2 ? ` +${state.docs.size - 2}` : ''));
+  }
   if (state.under && state.under.size) {
     const n = state.under.size;
     const names = Array.from(state.under).slice(0, 2)
@@ -498,6 +520,7 @@ function syncScope() {
   $('#scopeInfo').title = $('#scopeInfo').textContent;   // полный текст: в поле он обрезан
   $('#dates').classList.toggle('on', Boolean(state.from || state.to));
   $('#attToggle').classList.toggle('on', state.onlyAtt);
+  docChipsRender();
 }
 
 // ------------------------------------------------------- подчинённые источники
@@ -962,11 +985,146 @@ function hideBuildBanner() {
 
 // ------------------------------------------------------------------ старт
 
+// ------------------------------------------------- фильтр по конкретным документам
+
+// Отбор набирается в ДЕРЕВЕ (кнопка ◻ в строке документа): там видно, какое имя
+// у документа и из какого он корпуса. Здесь — сводка, плашки, поиск по отбору и
+// снятие. Отдельный фильтр нужен потому, что источник — это корпус на десятки-сотни
+// документов («e05_03 · 20 документов»), и вопрос часто про один из них.
+let docQ = '';
+
+function docChipsRender() {
+  const box = $('#docChips');
+  const btn = $('#docBtn');
+  const lbl = $('#docLabel');
+  const n = state.docs ? state.docs.size : 0;
+  if (box) {
+    box.innerHTML = '';
+    const items = Array.from(state.docs.values());
+    items.slice(0, 2).forEach((it) => {
+      const full = it.title || it.docId;
+      const chip = el('span', 'chip on');
+      chip.dataset.doc = it.source + '\u001f' + it.docId;
+      chip.title = `${sourceLabel(it.source)} · ${full} · клик — убрать из отбора`;
+      const short = full.length > 26 ? full.slice(0, 25) + '…' : full;
+      chip.innerHTML = `<span class="k">${escapeHtml(short)}</span><b class="x" title="убрать из отбора">×</b>`;
+      box.appendChild(chip);
+    });
+    if (n > 2) {
+      const more = el('span', 'chip more', `+${n - 2}`);
+      more.title = `ещё ${n - 2} документов в отборе — открыть список`;
+      more.dataset.docMore = '1';
+      box.appendChild(more);
+    }
+  }
+  if (btn) {
+    btn.classList.toggle('on', n > 0);
+    btn.title = n
+      ? `Искать только по ${n} документам — отбор правится здесь и в дереве (кнопка ◻)`
+      : 'Искать только по выбранным документам: добавьте их из дерева кнопкой ◻';
+  }
+  if (lbl) lbl.textContent = n ? `документы: ${n}` : 'все документы';
+  const cnt = $('#docCount');
+  if (cnt) cnt.textContent = n ? `в отборе: ${n}` : 'ничего не выбрано';
+}
+
+function renderDocList() {
+  const box = $('#docList');
+  if (!box) return;
+  box.innerHTML = '';
+  const all = Array.from(state.docs ? state.docs.entries() : []);
+  const items = all.filter(([, it]) => !docQ ||
+    ((it.title || '') + ' ' + it.docId + ' ' + sourceLabel(it.source)).toLowerCase().includes(docQ));
+  if (!items.length) {
+    box.appendChild(el('div', 'loading', all.length
+      ? 'ничего не найдено'
+      : 'документы не выбраны — добавьте их в дереве кнопкой ◻ на строке документа'));
+    return;
+  }
+  items.forEach(([key, it]) => {
+    const row = el('div', 'pop-row docrow');
+    const nm = el('span', 'nm', it.title || it.docId);
+    nm.title = `${sourceLabel(it.source)} · ${it.docId}`;
+    const src = el('span', 'cnt', sourceLeaf({ source: it.source, label: sourceLabel(it.source) }));
+    const rm = el('button', 'docx', '×');
+    rm.title = 'убрать документ из отбора';
+    rm.onclick = (e) => {
+      e.stopPropagation();
+      state.docs.delete(key);
+      renderDocList();
+      syncScope();
+      document.dispatchEvent(new CustomEvent('kb:docs-pruned'));
+    };
+    row.appendChild(nm);
+    row.appendChild(src);
+    row.appendChild(rm);
+    box.appendChild(row);
+  });
+}
+
+function initDocFilter() {
+  const btn = $('#docBtn');
+  const pop = $('#docPop');
+  if (!btn || !pop) return;
+  const toggle = (show) => {
+    const open = show === undefined ? pop.classList.contains('hidden') : show;
+    pop.classList.toggle('hidden', !open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) renderDocList();
+  };
+  btn.onclick = (e) => { e.stopPropagation(); toggle(); };
+  document.addEventListener('click', (e) => {
+    if (!pop.classList.contains('hidden') && !e.target.closest('.subwrap')) toggle(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !pop.classList.contains('hidden')) { toggle(false); btn.focus(); }
+  });
+  $('#docApply').onclick = () => toggle(false);
+  $('#docClose').onclick = () => toggle(false);
+  $('#docClear').onclick = () => {
+    state.docs.clear();
+    renderDocList();
+    syncScope();
+    document.dispatchEvent(new CustomEvent('kb:docs-pruned'));
+  };
+  $('#docQ').addEventListener('input', (e) => {
+    docQ = (e.target.value || '').trim().toLowerCase();
+    renderDocList();
+  });
+  // документ добавили/убрали в дереве (или переименовали): плашки и список — сразу
+  document.addEventListener('kb:docs-changed', () => {
+    docChipsRender();
+    if (!pop.classList.contains('hidden')) renderDocList();
+    syncScope();
+  });
+  document.addEventListener('kb:docs-pruned', () => {
+    docChipsRender();
+    if (!pop.classList.contains('hidden')) renderDocList();
+  });
+  // плашки документов: крестик снимает один, клик по «+N» открывает список
+  const box = $('#docChips');
+  if (box) {
+    box.addEventListener('click', (e) => {
+      const more = e.target.closest('[data-doc-more]');
+      if (more) { toggle(true); return; }
+      const chip = e.target.closest('.chip[data-doc]');
+      if (!chip) return;
+      e.stopPropagation();
+      state.docs.delete(chip.dataset.doc);
+      renderDocList();
+      syncScope();
+      document.dispatchEvent(new CustomEvent('kb:docs-pruned'));
+    });
+  }
+  docChipsRender();
+}
+
 async function boot() {
   initTheme();
   initFilters();
   initSourceFilter();
   initSubFilter();
+  initDocFilter();
   initChat();
   initTree();
   initSources();

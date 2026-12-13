@@ -432,7 +432,10 @@ function currentParams(query, k) {
       if (!sources) return true;
       return sources.some((s) => String(s) === src ||
         (src === 'confluence' && String(s).startsWith('confluence')));
-    })
+    }),
+    // отбор по конкретным документам: «источник\x1fключ» из дерева панели.
+    // Пусто — искать по всему выбранному корпусу, как раньше.
+    docs: Array.from(state.docs ? state.docs.keys() : [])
   };
 }
 

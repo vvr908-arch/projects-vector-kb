@@ -26,7 +26,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import add_source, config, source_registry as reg, store, textutil
+from . import add_source, config, doc_titles, source_registry as reg, store, textutil
 
 MANIFEST = "manifest.json"
 MAX_XLSX_ROWS = 5000
@@ -1714,6 +1714,9 @@ def ingest(slug: str, *, rebuild: bool = False, job=None) -> dict:
         con = store.connect()
         try:
             store.rebuild_codes(con)
+            # переиндексация вернула автоматические doc_title: ручные названия
+            # из панели накладываем снова, иначе правка «слетает» после ингеста
+            doc_titles.apply(con)
         finally:
             con.close()
 

@@ -103,6 +103,19 @@ CREATE TABLE IF NOT EXISTS project_override (
     created  TEXT NOT NULL,
     PRIMARY KEY (kind, key)
 );
+-- Ручное название документа поверх автоматического. У PDF в doc_title попадает первая
+-- строка титула («U B C P O L I C Y S T U D I O …»), у письма — тема разговора: такие
+-- имена правятся в дереве панели, и правка переживает пересборку индекса.
+-- Ключ — как у узла дерева: у книг (ПМИ/Excel) это `meta.file`, у почты — цепочка,
+-- у остальных — `doc_id`.
+CREATE TABLE IF NOT EXISTS doc_title_override (
+    source  TEXT NOT NULL,
+    doc_id  TEXT NOT NULL,
+    title   TEXT NOT NULL,
+    auto    TEXT,                       -- прежнее (автоматическое) имя: вернуть «как было»
+    created TEXT NOT NULL,
+    PRIMARY KEY (source, doc_id)
+);
 CREATE TABLE IF NOT EXISTS doc_links (
     key   TEXT PRIMARY KEY,     -- page:<id> | file:<норм.имя> | chtz:<КОД>
     url   TEXT NOT NULL,
@@ -400,13 +413,14 @@ def promote_index(live_db: pathlib.Path, live_vec: pathlib.Path,
 #   exclusion        — ручные исключения из поиска,
 #   hidden_chunk     — материализованный список скрытых (согласован с exclusion),
 #   project_override — ручные метки проекта поверх автоматических,
+#   doc_title_override — ручные названия документов поверх автоматических,
 #   person           — справочник лиц с алиасами,
 #   llm_usage        — журнал расхода модели (история, восстановлению не подлежит),
 #   dialog           — история вопросов-ответов бота,
 #   task             — поручения (статусы done/closed — ручные).
 CARRY_TABLES: tuple[str, ...] = (
     "emb_cache", "doc_links", "exclusion", "hidden_chunk", "project_override",
-    "person", "llm_usage", "dialog", "task",
+    "doc_title_override", "person", "llm_usage", "dialog", "task",
 )
 
 

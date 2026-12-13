@@ -405,6 +405,17 @@ COS_THRESHOLD_NEIGHBOUR: float = float(_search.get("cos_threshold_neighbour") or
 # чем у длинного вопроса (замер: «social impact definition» 0.38 против «social impact»
 # 0.55). Общий порог 0.45 отправлял такие фрагменты в weak и в хвост выдачи.
 COS_THRESHOLD_DEFINITION: float = float(_search.get("cos_threshold_definition") or 0.36)
+# Синтез/анализ: добирать найденный раздел документа ЦЕЛИКОМ, а не двумя соседними
+# фрагментами. Для анализа этого не хватало: таблица, её пояснение и следующий шаг
+# методики лежат в одном разделе, а в контекст попадали 2–3 куска.
+EXPAND_SECTION: bool = bool(_search.get("expand_section", True))
+# Потолки на раздел: раздел бывает размером с книгу (глава PDF на 400 фрагментов),
+# и без предела промпт перестаёт влезать в контекст модели.
+SECTION_MAX_CHUNKS: int = int(_search.get("section_max_chunks") or 40)
+SECTION_MAX_CHARS: int = int(_search.get("section_max_chars") or 60000)
+# Общий потолок контекста синтеза: разделов в выдаче до k штук, и по 60 тыс. знаков
+# на каждый промпт не влезает в контекст модели.
+SECTION_TOTAL_CHARS: int = int(_search.get("synth_context_max_chars") or 120000)
 
 
 def definition_intent() -> dict:

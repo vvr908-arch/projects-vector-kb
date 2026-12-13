@@ -2,7 +2,7 @@
 // вкладка источников, сворачивание и ресайз панели.
 import {
   $, el, api, qs, state, sourceLabel, sourceShort, sourceSort, ruDate, nfmt, pct, toast, skeleton, escapeHtml,
-  highlightHtml
+  highlightHtml, docPick, docPicked, docRetitle
 } from './util.js';
 
 const ICONS = {
@@ -644,12 +644,139 @@ function docNode(source, doc) {
   // документ может быть скрыт не своей записью, а корпусом или разделом Confluence:
   // тогда кнопка предлагает включить его точечно
   const inherited = prefixHidden(doc.path || [], docSource);
+  // отбор «искать только по этому документу»: документы добавляются в фильтр
+  // отсюда, из дерева, — в списке из десятков документов иначе не выбрать
+  line.querySelector('.cnt').before(docFilterBtn(docSource, doc));
+  line.querySelector('.cnt').before(docRenameBtn(docSource, doc, node));
   line.querySelector('.cnt').before(exToggle(kind, doc.doc_id, doc.title, inherited));
+  if (docPicked(docSource, doc.doc_id)) node.classList.add('docpick');
   markExcluded(node, line, kind, doc.doc_id, doc.title, inherited);
   const kids = el('div', 'kids');
   node.appendChild(line);
   node.appendChild(kids);
   return node;
+}
+
+// ------------------------------------------------------------- фильтр по документам
+
+// Кнопка «искать только по этому документу» в строке документа. Видна всегда (не
+// только по наведению): это основной способ набрать отбор из дерева, а скрытая
+// кнопка на 40 строках выглядела как отсутствие функции.
+function docFilterBtn(source, doc) {
+  const on = docPicked(source, doc.doc_id);
+  const btn = el('button', 'fbtn' + (on ? ' on' : ''), on ? '◼' : '◻');
+  btn.title = on
+    ? 'убрать документ из отбора (сейчас в фильтре: ' + nfmt(state.docs.size) + ')'
+    : 'добавить документ в отбор «искать только по этим документам»';
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const picked = docPick(source, doc.doc_id, doc.title);
+    btn.textContent = picked ? '◼' : '◻';
+    btn.classList.toggle('on', picked);
+    btn.title = picked
+      ? 'убрать документ из отбора (сейчас в фильтре: ' + nfmt(state.docs.size) + ')'
+      : 'добавить документ в отбор «искать только по этим документам»';
+    const host = btn.closest('.node');
+    if (host) host.classList.toggle('docpick', picked);
+    document.dispatchEvent(new CustomEvent('kb:docs-changed'));
+  };
+  return btn;
+}
+
+// Кнопка «переименовать документ»: правит подпись узла, а не имя файла на диске.
+function docRenameBtn(source, doc, node) {
+  const btn = el('button', 'rbtn', '✎');
+  btn.title = 'переименовать документ (подпись в дереве, выдаче и цитатах)';
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    openDocRename(source, doc, node);
+  };
+  return btn;
+}
+
+// Диалог переименования: одно поле + «вернуть автоматическое».
+function openDocRename(source, doc, node) {
+  const overlay = el('div', 'overlay');
+  const current = String(doc.title || doc.doc_id || '');
+  overlay.innerHTML =
+    '<div class="dialog narrow" role="dialog" aria-modal="true">' +
+    '<div class="dlg-head"><b>Название документа</b><span class="grow"></span>' +
+    '<button class="btn ghost icon" data-close title="Закрыть">✕</button></div>' +
+    '<div class="dlg-body"><label class="field"><span>Название в дереве, выдаче и цитатах</span>' +
+    `<input id="docNameInp" type="text" maxlength="300" value="${escapeHtml(current)}">` +
+    '<span class="hint">Текст фрагментов и файл на диске не меняются. Название источника — ' +
+    'в его настройках (кнопка + на узле корпуса).</span></label>' +
+    (doc.renamed ? '<div class="hint">Сейчас стоит ручное название.</div>' : '') +
+    '</div><div class="dlg-foot">' +
+    (doc.renamed ? '<button class="btn tiny ghost" id="docNameReset">вернуть автоматическое</button>' : '') +
+    '<span class="grow"></span>' +
+    '<button class="btn ghost" data-close>отмена</button>' +
+    '<button class="btn primary" id="docNameSave">сохранить</button></div></div>';
+  const close = () => overlay.remove();
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay || e.target.closest('[data-close]')) close();
+  });
+  document.addEventListener('keydown', function esc(ev) {
+    if (ev.key === 'Escape') { close(); document.removeEventListener('keydown', esc); }
+  });
+  const inp = overlay.querySelector('#docNameInp');
+  const apply = async (title) => {
+    const btn = overlay.querySelector('#docNameSave');
+    if (btn) btn.disabled = true;
+    try {
+      const out = await api('/api/docs/rename', {
+        method: 'POST',
+        body: JSON.stringify({ source, doc_id: doc.doc_id, title })
+      });
+      const shown = (title || '').trim() ? (out.title || title) : (out.auto || doc.doc_id);
+      doc.title = shown;
+      doc.renamed = Boolean((title || '').trim());
+      const line = node.querySelector(':scope > .line');
+      const nm = line && line.querySelector('.nm');
+      if (nm) { nm.textContent = shown; nm.title = shown; }
+      docRetitle(source, doc.doc_id, shown);
+      document.dispatchEvent(new CustomEvent('kb:docs-changed'));
+      toast((title || '').trim() ? 'название сохранено' : 'вернулось автоматическое название');
+      close();
+    } catch (err) {
+      toast(err.message || 'не удалось сохранить название');
+      const btn2 = overlay.querySelector('#docNameSave');
+      if (btn2) btn2.disabled = false;
+    }
+  };
+  overlay.querySelector('#docNameSave').onclick = () => {
+    const value = (inp.value || '').trim();
+    if (!value) { toast('название не может быть пустым'); inp.focus(); return; }
+    apply(value);
+  };
+  const reset = overlay.querySelector('#docNameReset');
+  if (reset) reset.onclick = () => apply('');
+  inp.onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); overlay.querySelector('#docNameSave').click(); }
+  };
+  document.body.appendChild(overlay);
+  inp.focus();
+  inp.select();
+}
+
+// Отметки отбора на уже отрисованном дереве: набор правится не только из дерева
+// (снять документ можно в плашке фильтра), и кнопки ◼/◻ не должны врать.
+function syncDocPicks() {
+  document.querySelectorAll('#tab-tree .node[data-doc]').forEach((node) => {
+    const src = node.dataset.docSource || '';
+    const on = docPicked(src, node.dataset.doc);
+    node.classList.toggle('docpick', on);
+    const btn = node.querySelector(':scope > .line > .fbtn');
+    if (btn) {
+      btn.textContent = on ? '◼' : '◻';
+      btn.classList.toggle('on', on);
+      btn.title = on
+        ? 'убрать документ из отбора (сейчас в фильтре: ' + nfmt(state.docs.size) + ')'
+        : 'добавить документ в отбор «искать только по этим документам»';
+    }
+  });
 }
 
 async function loadChunks(docEl) {
@@ -845,6 +972,7 @@ function bQuery(extra = {}) {
     chat: state.chat || null,
     section: state.section || null,
     under: Array.from(state.under || []),
+    docs: Array.from(state.docs ? state.docs.keys() : []),
     q: $('#bQ').value.trim() || null,
     att: state.onlyAtt ? 1 : null,
     sort: $('#bSort').value,
@@ -944,6 +1072,10 @@ function prepareBrowse() {
 
 export function initTree() {
   const pane = $('#treePane');
+
+  // отбор документов изменился (плашки фильтра, снятие источника): обновить ◼/◻
+  document.addEventListener('kb:docs-pruned', () => syncDocPicks());
+  document.addEventListener('kb:docs-changed', () => syncDocPicks());
 
   // смена проекта: кэш документов и листьев устарел — дерево собираем заново
   document.addEventListener('kb:project-changed', () => {
