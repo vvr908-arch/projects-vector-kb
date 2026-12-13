@@ -1069,7 +1069,7 @@ def _pdf_pages_columns(path: Path) -> list[tuple[int, str]]:
             # типографские пробелы (U+200A и подобные) рвут распознавание адресов
             raw_text = re.sub("[\u00a0\u2000-\u200d\u202f\u2007]", " ", raw_text)
             raw_text = re.sub(r"(https?)\s*:\s*/\s*/\s*", r"\1://", raw_text, flags=re.I)
-            text = textutil.normalize(raw_text)
+            text = textutil.normalize(_fix_cp1251_mojibake(raw_text))
             if text:
                 pages.append((page.number + 1, text))
     finally:
@@ -1079,6 +1079,39 @@ def _pdf_pages_columns(path: Path) -> list[tuple[int, str]]:
         pi, last = pages[-1]
         pages[-1] = (pi, last + "\n\nСноски и примечания:\n" + tail)
     return pages
+
+
+def _fix_cp1251_mojibake(text: str) -> str:
+    """Вернуть кириллицу, прочитанную как latin-1: «ÒÅÎÐÈß» → «ТЕОРИЯ».
+
+    У части PDF (шрифт без Unicode-карты) pymupdf отдаёт cp1251-байты символами
+    U+00C0…U+00FF, и русское название попадает в индекс латиницей: в заголовке
+    «ÒÅÎÐÈß ÈÇÌÅÍÅÍÈÉ», а поиск по «теория изменений» документ не находит.
+    Правило узкое: конвертируем, только если такие символы занимают ≥10 % текста
+    страницы и после конвертации кириллица составляет ≥30 % — иначе в обычном
+    английском тексте пострадали бы é/ü/ñ.
+    """
+    if not text:
+        return text
+    size = max(len(text), 1)
+    lat = sum(1 for ch in text if 0xC0 <= ord(ch) <= 0xFF)
+    if lat / size < 0.10:
+        return text
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0xC0 <= code <= 0xFF:
+            try:
+                out.append(bytes([code]).decode("cp1251"))
+            except UnicodeDecodeError:
+                out.append(ch)
+        else:
+            out.append(ch)
+    fixed = "".join(out)
+    cyr = sum(1 for ch in fixed if "\u0400" <= ch <= "\u04ff")
+    if cyr / size < 0.30:
+        return text
+    return fixed
 
 
 def _fix_wrap_hyphens(text: str) -> str:
