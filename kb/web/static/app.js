@@ -167,14 +167,25 @@ function updateGroupState(grp) {
   grp.classList.toggle('part', on > 0 && on < boxes.length);
 }
 
-function srcRow(s, shorts) {
+// Строка источника. Префикс группы («Методические рекомендации») в подписи не
+// повторяем — он уже в заголовке: иначе имя занимает две ширины списка и
+// обрезается на самом интересном месте. Полное имя остаётся в подсказке.
+function stripPrefix(text, prefix) {
+  const t = String(text || '');
+  const p = String(prefix || '');
+  if (!p || !t.toLowerCase().startsWith(p.toLowerCase())) return t;
+  const rest = t.slice(p.length).replace(/^[\s,.:;—–-]+/, '');
+  return rest.length >= 3 ? rest : t;
+}
+
+function srcRow(s, shorts, prefix) {
   const p = srcParts(s);
   const row = el('label', 'pop-row');
   const cb = document.createElement('input');
   cb.type = 'checkbox';
   cb.checked = state.selected.has(s.source);
   const code = el('span', 'code', p.num || shorts.get(s.source) || '');
-  const nm = el('span', 'nm', p.rest);
+  const nm = el('span', 'nm', stripPrefix(p.rest, prefix));
   nm.title = p.full;
   cb.onchange = () => {
     if (cb.checked) state.selected.add(s.source);
@@ -233,7 +244,8 @@ function srcGroup(key, title, members, shorts, forceOpen) {
 
   const kids = el('div', 'pop-kids');
   kids.hidden = !open;
-  members.forEach((s) => kids.appendChild(srcRow(s, shorts)));
+  const prefix = key === '~other' ? '' : title;
+  members.forEach((s) => kids.appendChild(srcRow(s, shorts, prefix)));
   grp.appendChild(head);
   grp.appendChild(kids);
   return grp;
