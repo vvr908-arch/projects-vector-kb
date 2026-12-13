@@ -118,8 +118,11 @@
   .pop-head-row .nm{flex:1}
   .pop-head-row .cnt{color:var(--muted2);font-variant-numeric:tabular-nums}
   .pop-kids{display:flex;flex-direction:column;gap:1px;margin-left:12px;padding-left:5px;
-            border-left:1px solid var(--line)}
+            border-left:1px solid var(--line2)}
   .pop-kids[hidden]{display:none}
+  /* одиночные источники идут после групп: отделяем их мягкой линией, чтобы не
+     читались как ещё один элемент последней группы */
+  .pop-row.solo-first{margin-top:5px;border-top:1px solid var(--line);padding-top:6px;border-radius:0}
   /* частичный выбор внутри раздела: название не «погашено», галочка в третьем состоянии */
   .pop-grp.part>.pop-head-row .nm{color:var(--text)}
   /* номер раздела в списке источников: моно-шрифт, фиксированная колонка */

@@ -319,9 +319,13 @@ function renderSrcList() {
     // при поиске состав групп меняется — раскрываем то, что нашли
     box.appendChild(srcGroup(key, capitalize(g.title), g.members, false));
   });
-  if (loose.length) {
-    box.appendChild(srcGroup('~other', `Прочее · ${loose.length}`, loose, SRC_GROUPS_OPEN.has('~other')));
-  }
+  // Одиночки выводим строками верхнего уровня: группа из одного источника —
+  // лишний уровень вложенности и лишний клик, чтобы до него добраться.
+  loose.forEach((s, i) => {
+    const row = srcRow(s, '');
+    if (i === 0 && groups.size) row.classList.add('solo-first');
+    box.appendChild(row);
+  });
   syncSourceLabel();
 }
 
