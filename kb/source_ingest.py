@@ -1021,18 +1021,18 @@ def _pdf_pages_columns(path: Path) -> list[tuple[int, str]]:
                 sizes[key] = sizes.get(key, 0) + len(txt)
                 x0, y0, x1, _y1 = (float(v) for v in (blk.get("bbox") or (0, 0, 0, 0)))
                 if x1 <= mid + 5:
-                    reg = "L"
+                    col = "L"
                 elif x0 >= mid - 5:
-                    reg = "R"
+                    col = "R"
                 else:
-                    reg = "F"
-                blocks.append((reg, y0, x0, txt, size))
+                    col = "F"
+                blocks.append((col, y0, x0, txt, size))
             if not blocks:
                 continue
             body_size = max(sizes, key=sizes.get) if sizes else 0.0
             body: list[tuple[str, float, float, str, float]] = []
             for blk in blocks:
-                reg, y0, x0, txt, size = blk
+                col, y0, x0, txt, size = blk
                 small = bool(body_size and size and size <= body_size * 0.97)
                 if small and y0 >= height * 0.68 and len(txt.strip()) >= 8:
                     footnotes.append(txt.strip())          # сноска внизу страницы
@@ -1277,10 +1277,10 @@ def chunk_rows(item: dict, path: Path) -> tuple[list[dict], str]:
     chunks = _split_long_chunks(chunks, max_tokens=360, overlap=80)
     _overlap_chunks(chunks, overlap=80)
     title = _doc_title(path, pages)
-    reg = _docs_registry().get(path.name) or {}
-    if reg.get("title"):
-        title = str(reg["title"])[:180]
-    author = str(reg.get("authors") or "")[:200]
+    reg_entry = _docs_registry().get(path.name) or {}
+    if reg_entry.get("title"):
+        title = str(reg_entry["title"])[:180]
+    author = str(reg_entry.get("authors") or "")[:200]
     src_name = item.get("name") or slug
     seen: set[str] = set()
     doc_links = collect_links(path)
@@ -1325,11 +1325,11 @@ def chunk_rows(item: dict, path: Path) -> tuple[list[dict], str]:
             "origin": f"источник «{src_name}»",
         }
         picked = links_for_text(doc_links, body)
-        if reg.get("url"):
+        if reg_entry.get("url"):
             # ссылка из книги-реестра важнее случайных гиперссылок внутри PDF
-            picked = [{"url": str(reg["url"]), "text": title[:200]}] + [
-                p for p in picked if p.get("url") != str(reg["url"])]
-            row["url"] = str(reg["url"])
+            picked = [{"url": str(reg_entry["url"]), "text": title[:200]}] + [
+                p for p in picked if p.get("url") != str(reg_entry["url"])]
+            row["url"] = str(reg_entry["url"])
         # адреса, напечатанные в тексте, — тоже ссылки фрагмента.
         # Берём и адреса всей страницы: на границе фрагмента ссылка обрывается
         # («…Principles. https»), и из самого фрагмента её не восстановить.
