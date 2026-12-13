@@ -34,12 +34,14 @@ function srcParts(s) {
   const full = String(s.label || sourceLabel(s.source) || s.source);
   const leaf = sourceLeaf({ source: s.source, label: full });
   const m = leaf.match(SRC_NUM_RE);
-  return {
-    full,
-    leaf,
-    num: m ? m[1].replace('_', '.') : '',
-    rest: m ? leaf.slice(m[0].length).trim() : leaf,
-  };
+  let num = m ? m[1].replace('_', '.') : '';
+  const rest = m ? leaf.slice(m[0].length).trim() : leaf;
+  // номер бывает и вторым словом: «Кейсы 03.1 Доверие» — код всё равно номер
+  if (!num) {
+    const t = rest.split(/\s+/);
+    if (t.length > 1 && /^\d{1,2}(?:[._]\d{1,2})*$/.test(t[1])) num = t[1].replace('_', '.');
+  }
+  return { full, leaf, num, rest };
 }
 
 // Короткая метка источника: номер («01.1», «03.04»), иначе — первые слова.
@@ -136,17 +138,27 @@ const SRC_GROUPS_OPEN = new Set();
 const LEAD_STOP = new Set(['по', 'и', 'для', 'в', 'на', 'с', 'о', 'об', 'от', 'к', 'из',
   'при', 'или', 'за', 'под', 'над', 'как', 'the', 'of', 'and', 'a', 'to', 'in']);
 
+// токен-код раздела: «03.1», «03.04», «01.» — часть нумерации, а не названия
+const CODE_TOKEN = /^\d{1,2}(?:[._]\d{1,2})*[.)]?$/;
+
 function sourcePrefix(s) {
   const p = srcParts(s);
-  const words = p.rest.split(/\s+/).filter(Boolean);
+  // Группируем по верхнему уровню названия: «01 Методические рекомендации ·
+  // 01.1 Международные организации» — это «Методические рекомендации», а не
+  // «Международные организации» (тот же корпус в другом проекте назван иначе).
+  const head = String(p.full).split('·')[0].replace(SRC_NUM_RE, '').trim();
+  const words = (head || p.rest).split(/\s+/).filter(Boolean);
   const picked = [];
   for (const w of words) {
+    // код обрывает префикс: «Кейсы 03.1 Доверие» и «Кейсы 03.2 …» — одна
+    // группа «Кейсы», а не по группе на каждый кейс
+    if (CODE_TOKEN.test(w)) break;
     // служебное слово обрывает префикс: «Отчеты с использованием…» → «Отчеты»
     if (picked.length && LEAD_STOP.has(w.toLowerCase())) break;
     picked.push(w);
     if (picked.length >= 2) break;
   }
-  return picked.join(' ') || p.rest;
+  return picked.join(' ') || head || p.rest;
 }
 
 function capitalize(s) {
@@ -175,17 +187,31 @@ function stripPrefix(text, prefix) {
   const p = String(prefix || '');
   if (!p || !t.toLowerCase().startsWith(p.toLowerCase())) return t;
   const rest = t.slice(p.length).replace(/^[\s,.:;—–-]+/, '');
-  return rest.length >= 3 ? rest : t;
+  // Снимаем префикс, только если остаётся фраза. Одно слово («…эффективности»)
+  // без префикса не читается — тогда показываем название целиком.
+  const words = rest.split(/\s+/).filter(Boolean);
+  return words.length >= 2 ? rest : t;
 }
 
-function srcRow(s, shorts, prefix) {
+function srcRow(s, prefix) {
   const p = srcParts(s);
   const row = el('label', 'pop-row');
   const cb = document.createElement('input');
   cb.type = 'checkbox';
   cb.checked = state.selected.has(s.source);
-  const code = el('span', 'code', p.num || shorts.get(s.source) || '');
-  const nm = el('span', 'nm', stripPrefix(p.rest, prefix));
+  // в колонке кода — только настоящий номер: подставлять сюда начало названия
+  // значит дублировать его же в тексте строки
+  const code = el('span', 'code', p.num || '');
+  let text = stripPrefix(p.rest, prefix);
+  // номер уже стоит в колонке кода — в тексте он лишний («03.1 Доверие» при
+  // колонке «03.1» читалось бы дважды)
+  if (p.num) {
+    const esc = p.num.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    text = text.replace(new RegExp('(^|\\s)' + esc + '(?=\\s|$|[.,;:])'), ' ')
+      .replace(/\s{2,}/g, ' ').trim();
+  }
+  if (text.length < 3) text = stripPrefix(p.rest, prefix);
+  const nm = el('span', 'nm', text);
   nm.title = p.full;
   cb.onchange = () => {
     if (cb.checked) state.selected.add(s.source);
@@ -204,7 +230,7 @@ function srcRow(s, shorts, prefix) {
 
 // Группа = раздел («01 · Методические рекомендации»): чекбокс включает/выключает
 // весь раздел, стрелка разворачивает список источников внутри.
-function srcGroup(key, title, members, shorts, forceOpen) {
+function srcGroup(key, title, members, forceOpen) {
   const grp = el('div', 'pop-grp');
   grp.dataset.key = key;
   const open = forceOpen || SRC_GROUPS_OPEN.has(key);
@@ -245,7 +271,7 @@ function srcGroup(key, title, members, shorts, forceOpen) {
   const kids = el('div', 'pop-kids');
   kids.hidden = !open;
   const prefix = key === '~other' ? '' : title;
-  members.forEach((s) => kids.appendChild(srcRow(s, shorts, prefix)));
+  members.forEach((s) => kids.appendChild(srcRow(s, prefix)));
   grp.appendChild(head);
   grp.appendChild(kids);
   return grp;
@@ -255,7 +281,6 @@ function renderSrcList() {
   const box = $('#srcList');
   if (!box) return;
   const items = sourcesForChips();
-  const shorts = shortLabels(items);
   const q = srcQ.trim().toLowerCase();
   const shown = items.filter((s) => {
     if (!q) return true;
@@ -271,7 +296,7 @@ function renderSrcList() {
   // При поиске — плоский список без групп: пользователь ищет конкретный
   // источник, и «Прочее · 2» из результатов только мешает.
   if (q) {
-    shown.forEach((s) => box.appendChild(srcRow(s, shorts)));
+    shown.forEach((s) => box.appendChild(srcRow(s, '')));
     syncSourceLabel();
     return;
   }
@@ -292,10 +317,10 @@ function renderSrcList() {
   });
   groups.forEach((g, key) => {
     // при поиске состав групп меняется — раскрываем то, что нашли
-    box.appendChild(srcGroup(key, capitalize(g.title), g.members, shorts, Boolean(q)));
+    box.appendChild(srcGroup(key, capitalize(g.title), g.members, false));
   });
   if (loose.length) {
-    box.appendChild(srcGroup('~other', `Прочее · ${loose.length}`, loose, shorts, Boolean(q) || SRC_GROUPS_OPEN.has('~other')));
+    box.appendChild(srcGroup('~other', `Прочее · ${loose.length}`, loose, SRC_GROUPS_OPEN.has('~other')));
   }
   syncSourceLabel();
 }
