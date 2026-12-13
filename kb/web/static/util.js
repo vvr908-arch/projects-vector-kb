@@ -140,10 +140,24 @@ export function escapeHtml(s) {
 }
 
 // Служебные слова: в запросе «как загрузить из ТИС» подсвечивать «как» во всём тексте
-// бессмысленно — оно есть в каждом фрагменте.
+// бессмысленно — оно есть в каждом фрагменте. Английский список обязателен отдельно:
+// вопрос «what is the authors' approach…» иначе подсвечивал каждый «the» в документе
+// (11 маркеров на экран), и подсветка переставала что-либо значить.
 const STOP_WORDS = new Set(['как', 'что', 'для', 'или', 'при', 'это', 'все', 'всё', 'чем',
   'без', 'под', 'над', 'про', 'где', 'так', 'уже', 'ещё', 'его', 'её', 'они', 'она', 'оно',
-  'тот', 'эта', 'эти', 'этот', 'ли', 'бы', 'же', 'если', 'когда', 'нужно', 'надо']);
+  'тот', 'эта', 'эти', 'этот', 'ли', 'бы', 'же', 'если', 'когда', 'нужно', 'надо',
+  // английские артикли, предлоги, союзы, местоимения и вспомогательные глаголы
+  'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'at', 'by', 'for', 'with',
+  'from', 'into', 'over', 'about', 'as', 'than', 'then', 'so', 'such', 'not', 'no',
+  'but', 'if', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', 'do', 'does',
+  'did', 'done', 'have', 'has', 'had', 'will', 'would', 'shall', 'should', 'can',
+  'could', 'may', 'might', 'must', 'it', 'its', 'they', 'their', 'them', 'this',
+  'that', 'these', 'those', 'there', 'here', 'what', 'which', 'who', 'whom', 'whose',
+  'how', 'why', 'when', 'where', 'we', 'our', 'us', 'you', 'your', 'i', 'me', 'my',
+  'he', 'she', 'his', 'her', 'him', 'all', 'any', 'some', 'more', 'most', 'other',
+  'only', 'own', 'same', 'too', 'very', 'just', 'also', 'both', 'each', 'between',
+  'through', 'during', 'before', 'after', 'above', 'below', 'under', 'again',
+  'further', 'once', 'because', 'while', 'however', 'therefore']);
 
 // Значимые слова запроса/фильтра: по ним подсвечиваются совпадения в тексте фрагмента
 // (в TUI то же самое делает reverse bold). Токен — буквы/цифры, внутри допустимы точка
@@ -169,13 +183,34 @@ export function highlightHtml(text, query) {
   const src = String(text == null ? '' : text);
   const words = queryWords(query);
   if (!words.length || !src) return escapeHtml(src);
-  const esc = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const stem = (w) => (w.length <= 4 ? w : w.length <= 6 ? w.slice(0, -1) : w.slice(0, -2));
+  // экранирование под регулярку без класса с квадратными скобками: спецсимволы
+  // получают обратную косую, остальные остаются как есть
+  const ESC_CHARS = '.*+?^$(){}|[]\\';
+  const esc = (w) => Array.from(w)
+    .map((ch) => (ESC_CHARS.includes(ch) ? '\\' + ch : ch)).join('');
+  // русская основа: отрезаем окончание, иначе «спецификация» ≠ «спецификации»
+  const ruStem = (w) => (w.length <= 4 ? w : w.length <= 6 ? w.slice(0, -1) : w.slice(0, -2));
+  // английская основа: proxies → proxy, approaches → approach, authors → author
+  const enStem = (w) => {
+    if (/ies$/.test(w) && w.length > 4) return w.slice(0, -3) + 'y';
+    if (/(ches|shes|sses|xes|zes)$/.test(w)) return w.slice(0, -2);
+    if (/s$/.test(w) && !/ss$/.test(w) && w.length > 3) return w.slice(0, -1);
+    return w;
+  };
   const pattern = (w) => {
-    // код: целиком как есть; «(?!\.?\d)» не даёт «КАЗ.07» подсветить внутри «КАЗ.07.1»
-    if (/[0-9.\-]/.test(w)) return esc(w) + (/[0-9]$/.test(w) ? '(?!\\.?\\d)' : '');
+    // код: целиком как есть; «(?![.]?[0-9])» не даёт «КАЗ.07» подсветить внутри «КАЗ.07.1»
+    // (в строковом литерале JS «\d» превращается в «d» — пишем классы без обратной косой)
+    if (/[0-9.\-]/.test(w)) return esc(w) + (/[0-9]$/.test(w) ? '(?![.]?[0-9])' : '');
+    // английские слова: сама форма и основа без окончания (proxies|proxy),
+    // иначе «proxies» не подсвечивалось бы основой «proxy»
+    if (/^[a-z]+$/.test(w)) {
+      const forms = Array.from(new Set([w, enStem(w)])).sort((a, b) => b.length - a.length);
+      return forms.map((f) => (f.length <= 3
+        ? '(?<![A-Za-z])' + esc(f) + '(?![A-Za-z])'
+        : esc(f))).join('|');
+    }
     if (w.length <= 4) return '(?<![0-9A-Za-zА-Яа-яЁё_])' + esc(w) + '(?![0-9A-Za-zА-Яа-яЁё_])';
-    return esc(stem(w));
+    return esc(ruStem(w));
   };
   const re = new RegExp('(' + words.map(pattern).join('|') + ')', 'gi');
   return src.split(re)
