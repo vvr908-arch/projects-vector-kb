@@ -26,7 +26,7 @@ const REFUSAL_FIELDS = [
 // ------------------------------------------------------------------ модалка
 
 function shell() {
-  close(true);
+  close(true, true);
   const overlay = el('div', 'overlay wizard');
   overlay.innerHTML =
     '<div class="dialog wide" role="dialog" aria-modal="true">' +
@@ -38,18 +38,78 @@ function shell() {
   overlay.addEventListener('click', (e) => {
     if (e.target === overlay || e.target.closest('[data-close]')) close(false);
   });
+  overlay.addEventListener('input', onEdit);
+  overlay.addEventListener('change', onEdit);
   document.addEventListener('keydown', onEsc);
   document.body.appendChild(overlay);
-  wiz = { overlay, step: 1, state: null, jobId: '', logLines: [], jobState: null };
+  wiz = { overlay, step: 1, state: null, jobId: '', logLines: [], jobState: null, touched: false };
   return overlay;
 }
 
 function onEsc(e) {
-  if (e.key === 'Escape' && wiz) close(false);
+  if (e.key !== 'Escape' || !wiz) return;
+  const bar = wiz.overlay.querySelector('#wizDirty');
+  if (bar) { bar.remove(); return; }      // Esc отменяет и сам вопрос: форма остаётся
+  close(false);
 }
 
-function close(markDismissed) {
+// ------------------------------------------------------------------ несохранённые правки
+
+// Флаг «в форме что-то вводили» ставится любым вводом внутри мастера и снимается
+// только успешным сохранением. Закрытие по клику мимо формы, по ✕ или Esc больше
+// не выбрасывает правки молча: сначала явный выбор.
+function onEdit() {
+  if (wiz) wiz.touched = true;
+}
+
+function markClean() {
   if (!wiz) return;
+  wiz.touched = false;
+  const bar = wiz.overlay.querySelector('#wizDirty');
+  if (bar) bar.remove();
+}
+
+function hasEdits() {
+  return Boolean(wiz && wiz.touched);
+}
+
+// Плашка над кнопками диалога. «Сохранить и закрыть» переиспользует кнопку самого
+// шага (#wSave/#lgSave/#rsSave): второй реализации сохранения быть не должно.
+function askDiscard(markDismissed) {
+  if (!wiz) return;
+  const dlg = wiz.overlay.querySelector('.dialog');
+  if (!dlg || dlg.querySelector('#wizDirty')) return;
+  const saveBtn = dlg.querySelector('#wSave, #lgSave, #rsSave');
+  const bar = el('div', 'dlg-dirty');
+  bar.id = 'wizDirty';
+  bar.innerHTML = '<span class="msg"><b>Есть несохранённые изменения.</b>' +
+    '<span class="mini">поля формы отличаются от записанного в project.yaml</span></span>' +
+    '<span class="acts">' +
+    (saveBtn ? '<button class="btn primary" data-act="save">Сохранить и закрыть</button>' : '') +
+    '<button class="btn" data-act="back">Вернуться к форме</button>' +
+    '<button class="btn ghost" data-act="drop">Закрыть без сохранения</button></span>';
+  dlg.insertBefore(bar, dlg.querySelector('.dlg-foot'));
+  bar.querySelector('[data-act="back"]').onclick = () => bar.remove();
+  bar.querySelector('[data-act="drop"]').onclick = () => close(markDismissed, true);
+  const saveAndClose = bar.querySelector('[data-act="save"]');
+  if (saveAndClose) {
+    saveAndClose.onclick = async () => {
+      saveAndClose.disabled = true;
+      saveBtn.click();
+      // сохранение шага асинхронное и перерисовывает форму — ждём, пока оно снимет флаг
+      for (let i = 0; i < 40 && wiz && wiz.touched; i += 1) {
+        await new Promise((done) => setTimeout(done, 150));
+      }
+      if (!wiz) return;
+      if (wiz.touched) { saveAndClose.disabled = false; return; }  // не сохранилось
+      close(markDismissed, true);
+    };
+  }
+}
+
+function close(markDismissed, force) {
+  if (!wiz) return;
+  if (!force && hasEdits()) { askDiscard(markDismissed); return; }
   if (wiz.jobId) { try { wiz.jobId = ''; } catch (e) { /* ok */ } }
   wiz.overlay.remove();
   wiz = null;
@@ -204,6 +264,7 @@ function drawProvider() {
       body.querySelector('#wKey').value = '';
       await loadState();
       drawProvider();
+      markClean();
     } catch (e) { toast(e.message || 'не удалось сохранить'); }
   };
 }
@@ -490,6 +551,7 @@ async function saveLanguage() {
   try {
     wiz.lang = await api('/api/settings/language', { method: 'POST', body: JSON.stringify(payload) });
     renderLanguage();
+    markClean();
     toast('языковые настройки сохранены в project.yaml');
     // быстрые контролы в строке фильтров должны увидеть новый набор языков
     document.dispatchEvent(new CustomEvent('kb:language-changed'));
@@ -613,6 +675,7 @@ async function saveResearch() {
     wiz.research = await api('/api/settings/research',
                              { method: 'POST', body: JSON.stringify(payload) });
     renderResearch();
+    markClean();
     toast('настройки исследования сохранены в project.yaml');
   } catch (e) {
     toast(e.message || 'не удалось сохранить настройки исследования');

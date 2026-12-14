@@ -635,6 +635,22 @@
   .wiz-det > summary::before{content:'▸';color:var(--muted2);font-size:10px}
   .wiz-det[open] > summary::before{content:'▾'}
   .wiz-det[open] > summary{margin-bottom:7px}
+  /* Промпты шага «Исследование» (план, синтез) и правила промпта: textarea на всю
+     ширину формы. Браузерное умолчание ~20 колонок заставляло править длинные
+     правила в узкой колонке. */
+  .wiz-det > textarea,.dlg-body > textarea{width:100%;box-sizing:border-box;display:block;
+    border:1px solid var(--line2);border-radius:4px;background:var(--panel);color:var(--text);
+    font:inherit;font-size:11.5px;line-height:1.45;padding:6px 8px;resize:vertical;margin-top:2px}
+  .wiz-det > textarea:focus,.dlg-body > textarea:focus{outline:none;border-color:var(--accent)}
+  /* «Есть несохранённые изменения»: полоса над кнопками диалога, чтобы закрытие
+     формы было осознанным выбором, а не молчаливой потерей правок. */
+  .dlg-dirty{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px;
+             border-top:1px solid var(--line2);background:var(--accent-soft);font-size:11.5px;
+             color:var(--muted)}
+  .dlg-dirty .msg{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;
+                  flex:1 1 220px;min-width:0}
+  .dlg-dirty .acts{display:flex;gap:6px;flex-shrink:0;margin-left:auto}
+  .dlg-dirty b{color:var(--text)}
   .refgrid{display:grid;grid-template-columns:44px minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);
            gap:5px;align-items:center;margin-bottom:3px}
   .refgrid .hd{font-size:9px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted2);
