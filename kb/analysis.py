@@ -679,7 +679,7 @@ def _synth_prompt(question: str, aspects: list[str], results: list[dict],
     return [{"role": "user", "content": filled}]
 
 
-def _results_text(results: list[dict], limit: int = 60000) -> str:
+def _results_text(results: list[dict], limit: int = 30000) -> str:
     """Результаты субагентов текстом: компактно, но с цитатами (по ним пишется отчёт)."""
     parts = []
     for n, res in enumerate(results, 1):
@@ -693,7 +693,7 @@ def _results_text(results: list[dict], limit: int = 60000) -> str:
                  + (f" · {res.get('summary')}" if res.get("summary") else "")]
         if res.get("reason"):
             lines.append(f"    причина: {res.get('reason')}")
-        for f in (res.get("findings") or [])[:6]:
+        for f in (res.get("findings") or [])[:5]:
             quote = (f.get("quote") or "").strip()
             lines.append(f"    - [{f.get('aspect') or 'без аспекта'}] {f.get('finding')}"
                          + (f' · «{quote[:300]}»' if quote else ""))
@@ -756,7 +756,12 @@ def synth(question: str, plan: dict, results: list[dict], cfg: dict,
           *, user: dict | None = None) -> dict:
     """Фаза 3: единый отчёт по аспектам + список отклонённых документов."""
     started = time.monotonic()
-    model = str(cfg.get("synth_model") or "") or config.CHAT_MODEL
+    # По умолчанию сводку собирает llm.answer_model, а не llm.chat_model: это сборка
+    # готовых находок, а не рассуждение. Замер на 30 документах: reasoning-модель
+    # потратила 16.8 тыс. токенов на «размышления», всё равно упёрлась в лимит
+    # (обрыв) и стоила $0.053 против $0.013 у обычной — и та же сводка на обычной
+    # модели уложилась в один вызов без обрыва.
+    model = str(cfg.get("synth_model") or "") or config.ANSWER_MODEL
     aspects = [str(a) for a in (cfg.get("aspects") or []) if str(a).strip()]
     if not aspects:
         aspects = _aspects_from_results(results)
@@ -774,13 +779,24 @@ def synth(question: str, plan: dict, results: list[dict], cfg: dict,
     messages = _synth_prompt(question, aspects, ok + [r for r in results if r.get("error")],
                              rejected, cfg, lang)
     res: dict = {}
-    try:
-        res = _chat(messages, model=model, max_tokens=int(cfg.get("synth_max_tokens") or 8000))
-        report = (res.get("content") or "").strip()
-        error = ""
-    except Exception as exc:                      # noqa: BLE001
-        report = ""
-        error = f"{type(exc).__name__}: {exc}"
+    report, error = "", ""
+    attempts = [model] + ([config.ANSWER_MODEL] if config.ANSWER_MODEL
+                          and config.ANSWER_MODEL != model else [])
+    for name in attempts:
+        try:
+            res = _chat(messages, model=name, max_tokens=int(cfg.get("synth_max_tokens") or 8000))
+            report = (res.get("content") or "").strip()
+            truncated = bool((res.get("usage") or {}).get("truncated"))
+            error = ""
+        except Exception as exc:                  # noqa: BLE001 — сеть/ключ/модель
+            report, truncated = "", False
+            error = f"{type(exc).__name__}: {exc}"
+        if report and not truncated:
+            model = name
+            break
+        if report:
+            # ответ есть, но оборван: оставляем его как последний шанс и пробуем ещё раз
+            error = error or f"ответ оборван по лимиту ({name})"
     fallback = ""
     if not report:
         # пустой ответ модели — не повод отдавать пустую выдачу
