@@ -592,6 +592,36 @@ def cmd_analysis(args) -> None:
     """Режим «анализ»: скрининг по источникам → параллельный анализ документов → отчёт."""
     from . import analysis as analysis_mod
     t0 = time.time()
+    if args.runs:
+        rows = analysis_mod.list_runs(40)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+            return
+        if not rows:
+            print("сохранённых прогонов нет: они пишутся при каждом запуске анализа")
+            return
+        print(f"сохранённые прогоны ({analysis_mod.cache_stats()['runs_dir']}):")
+        for row in rows:
+            print(f"  {row['id']}  {row['ts']}  документов {row['docs']:>3}  "
+                  f"отчёт {row['report_len']:>6} зн.  ${row['cost_usd'] or 0:<8}  "
+                  f"{str(row['question'])[:60]}")
+        return
+    if args.resynth:
+        try:
+            out = analysis_mod.resynth(args.resynth, model=args.model)
+        except Exception as e:      # noqa: BLE001 — нет файла / модель недоступна
+            print(f"пересборка не удалась ({type(e).__name__}: {e}).")
+            return
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+            return
+        print(out["report"] or "(отчёт пуст)")
+        stats = out.get("stats") or {}
+        print(f"\nсводка: {stats.get('model')} · {stats.get('seconds')} с · "
+              f"{stats.get('tokens_in')}→{stats.get('tokens_out')} ток. · ${stats.get('cost_usd')}")
+        if out.get("report_fallback"):
+            print("резервный отчёт:", out["report_fallback"])
+        return
     params = {k: v for k, v in _search_params(args).items()
               if k in _RESEARCH_KEYS + ("under", "author_role")}
     try:
@@ -621,7 +651,7 @@ def cmd_analysis(args) -> None:
             return
     try:
         result = analysis_mod.run(args.query, plan=plan, aspects=args.aspects,
-                                  parallelism=args.parallel, **params)
+                                  parallelism=args.parallel, no_cache=args.no_cache, **params)
     except Exception as e:      # noqa: BLE001
         print(f"анализ не выполнен ({type(e).__name__}: {e}).")
         return
@@ -630,10 +660,15 @@ def cmd_analysis(args) -> None:
         return
     print()
     print(analysis_mod.format_report(result))
+    cached = result.get("cached") or 0
     print(f"\nвсего {round((time.time() - t0) * 1000)} мс, "
           f"оценка была {result.get('estimate', {}).get('seconds')} с / "
           f"${result.get('estimate', {}).get('cost_usd')}, "
-          f"факт ${(result.get('totals') or {}).get('cost_usd')}")
+          f"факт ${(result.get('totals') or {}).get('cost_usd')}"
+          + (f", из кэша {cached} док." if cached else ""))
+    if result.get("run_id"):
+        print(f"прогон сохранён: {result['run_id']} "
+              f"(пересборка отчёта: python -m kb.cli analysis --resynth {result['run_id']})")
 
 
 def cmd_usage(args) -> None:
@@ -994,7 +1029,16 @@ def main(argv=None) -> int:
     an = sub.add_parser("analysis", aliases=["анализ"],
                         help="режим «анализ»: скрининг по источникам → параллельный анализ "
                              "каждого документа → сводный отчёт (дорого, со сметой и подтверждением)")
-    an.add_argument("query", help="что именно надо выяснить по корпусу (исследовательский вопрос)")
+    an.add_argument("query", nargs="?", default=None,
+                    help="что именно надо выяснить по корпусу (исследовательский вопрос); "
+                         "не нужен с --runs/--resynth")
+    an.add_argument("--runs", action="store_true",
+                    help="список сохранённых прогонов (их отчёт можно пересобрать)")
+    an.add_argument("--resynth", metavar="ID",
+                    help="пересобрать отчёт сохранённого прогона — без повторного анализа документов")
+    an.add_argument("--no-cache", action="store_true", dest="no_cache",
+                    help="не брать готовые разборы документов из кэша")
+    an.add_argument("--model", help="модель сводки (с --resynth; пусто — analysis.synth_model)")
     _add_search_args(an, batch=False)
     an.add_argument("--top", type=int, default=None,
                     help="сколько документов анализировать (по умолчанию analysis.top_docs)")

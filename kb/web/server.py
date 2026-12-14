@@ -347,6 +347,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif path == "/api/settings/analysis":
                 self._ok(config.analysis_settings())
+            elif path == "/api/analysis/runs":
+                self._ok({"runs": analysis_mod.list_runs(40),
+                          "cache": analysis_mod.cache_stats()})
+            elif path == "/api/analysis/run":
+                run_id = (qs.get("id") or [""])[0].strip()
+                try:
+                    self._ok(analysis_mod.load_run(run_id))
+                except FileNotFoundError as exc:
+                    self._err(str(exc), 404)
+                except ValueError as exc:
+                    self._err(str(exc), 400)
 
             elif path == "/api/research":
                 args = self._search_args(qs)
@@ -431,6 +442,21 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/settings/analysis":
                 # режим «анализ»: лимиты, модели, цены и промпты — в project.yaml
                 self._ok(config.save_analysis_settings(body))
+            elif parsed.path == "/api/analysis/resynth":
+                # сводка по сохранённым результатам: платится один вызов модели
+                run_id = str(body.get("id") or "").strip()
+                if not run_id:
+                    self._err("не указан id прогона", 400)
+                    return
+                try:
+                    self._ok(analysis_mod.resynth(run_id, model=body.get("model") or None))
+                except FileNotFoundError as exc:
+                    self._err(str(exc), 404)
+                except ValueError as exc:
+                    self._err(str(exc), 400)
+                except Exception as exc:          # noqa: BLE001 — текст уйдёт в браузер
+                    print(traceback.format_exc(), file=sys.stderr, flush=True)
+                    self._err(f"пересборка не удалась: {type(exc).__name__}: {exc}", 500)
             elif parsed.path == "/api/ask":
                 self._ok(service.ask(
                     str(body.get("q") or ""),

@@ -120,6 +120,46 @@ async function screen() {
 
 // ------------------------------------------------------- шаг 2: анализ отбора
 
+// Панель сохранённого прогона: отчёт можно пересобрать, не платя за анализ документов
+// заново — на диске лежат результаты всех субагентов.
+function runBar(data, msg) {
+  const bar = el('div', 'an-runbar');
+  const cached = Number(data.cached || 0);
+  bar.innerHTML = `<span class="mini">прогон сохранён: ${escapeHtml(data.run_id || '—')}` +
+    (cached ? ` · разборов из кэша: ${cached}` : '') + '</span>' +
+    '<span class="grow"></span>' +
+    '<select class="sel" id="anReModel" title="Модель сводки при пересборке">' +
+    '<option value="">как в профиле</option>' +
+    '<option value="deepseek-v4-flash">быстрая</option>' +
+    '<option value="deepseek-v4-flash-thinking">думающая</option></select>' +
+    '<button class="btn tiny" id="anReBtn" title="Собрать отчёт заново по сохранённым результатам документов">Пересобрать отчёт</button>';
+  const btn = bar.querySelector('#anReBtn');
+  if (!data.run_id) { btn.disabled = true; btn.title = 'прогон не сохранён'; }
+  btn.onclick = async () => {
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = 'пересобираю…';
+    try {
+      const out = await api('/api/analysis/resynth', {
+        method: 'POST',
+        body: JSON.stringify({ id: data.run_id, model: bar.querySelector('#anReModel').value })
+      });
+      let rep = msg.querySelector('.view-answer');
+      if (!rep) { rep = el('div', 'view-answer'); msg.insertBefore(rep, bar); }
+      rep.innerHTML = out.report ? renderRich(out.report)
+        : '<div class="err">сводка пуста: ' + escapeHtml(out.report_error || 'причина неизвестна') + '</div>';
+      const st = out.stats || {};
+      toast(`отчёт пересобран: ${st.model || '—'}, ${st.seconds ?? '—'} с, $${Number(st.cost_usd || 0).toFixed(4)}`);
+    } catch (e) {
+      toast('пересборка не удалась: ' + (e.message || e));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  };
+  return bar;
+}
+
 function statsTable(results) {
   const table = el('table', 'an-stats');
   const head = '<thead><tr><th>документ</th><th>релев.</th><th>ток. вх</th>' +
@@ -130,7 +170,7 @@ function statsTable(results) {
       : (r.error ? 'ошибка' : '—');
     return '<tr>' +
       `<td>${escapeHtml(String(r.title || r.doc_id || '').slice(0, 70))}` +
-      ` <span class="mini">${escapeHtml(r.source || '')}</span></td>` +
+      ` <span class="mini">${escapeHtml(r.source || '')}${r.cached ? ' · кэш' : ''}</span></td>` +
       `<td class="c${mark === 'нет' ? ' no' : ''}">${mark}</td>` +
       `<td class="num">${nfmt(s.tokens_in || 0)}</td>` +
       `<td class="num">${nfmt(s.tokens_out || 0)}</td>` +
@@ -238,6 +278,7 @@ function run() {
       }
       msg.appendChild(findingsBlock(d.results));
       msg.appendChild(statsTable(d.results));
+      msg.appendChild(runBar(d, msg));
       if ((d.rejected || []).length) {
         const rej = el('div', 'an-rejected');
         rej.innerHTML = '<b>Рассмотрены и признаны нерелевантными</b>' +
@@ -250,8 +291,10 @@ function run() {
     const totals = d.totals || {};
     const results = d.results || [];
     const rel = results.filter((r) => r.relevant === true).length;
-    setWho(msg, `анализ · релевантны ${rel} из ${results.length} · ${d.elapsed ?? 0} с · ` +
-      `${money(totals.cost_usd)} · токенов ${nfmt(totals.tokens_in || 0)}/${nfmt(totals.tokens_out || 0)}`);
+    setWho(msg, `анализ · релевантны ${rel} из ${results.length}` +
+      (d.cached ? ` · из кэша ${d.cached}` : '') +
+      ` · ${d.elapsed ?? 0} с · ${money(totals.cost_usd)} · ` +
+      `токенов ${nfmt(totals.tokens_in || 0)}/${nfmt(totals.tokens_out || 0)}`);
     $('#thread').scrollTop = $('#thread').scrollHeight;
   });
 

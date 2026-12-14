@@ -817,3 +817,9 @@
   .an-find-row .asp{color:var(--muted2);font-size:10px;overflow:hidden;text-overflow:ellipsis}
   .an-find-row .txt .q{display:block;color:var(--muted);font-style:italic;margin-top:2px}
   .an-find-sum{padding:4px 0 6px}
+  /* панель сохранённого прогона анализа: пересборка отчёта без повторного разбора */
+  .an-runbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0 2px;
+             padding:6px 8px;border:1px solid var(--line2);border-radius:6px;
+             background:var(--panel2)}
+  .an-runbar .grow{flex:1}
+  .an-runbar .sel{height:24px;font-size:11px}

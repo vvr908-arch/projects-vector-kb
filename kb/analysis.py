@@ -26,12 +26,15 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 from . import config, embed, project_config, query_intent, search, store
 
@@ -576,6 +579,18 @@ def analyze_doc(question: str, doc: dict, aspects: list[str], cfg: dict,
                 "stats": {"seconds": 0.0, "tokens_in": 0, "tokens_out": 0,
                           "cached": 0, "cost_usd": 0.0, "model": model}}
 
+    key = _doc_cache_key(question, doc, text, model, cfg)
+    cached = None if cfg.get("no_cache") else cache_get(key)
+    if cached:
+        out = dict(cached)
+        out["cached"] = True
+        out["mode"] = mode
+        out["stats"] = {"model": str(cached.get("stats", {}).get("model") or model),
+                        "seconds": 0.0, "tokens_in": 0, "tokens_out": 0, "cached": 0,
+                        "cost_usd": 0.0, "doc_chars": len(text), "mode": mode}
+        _log(user, question, out)                    # факт вызова в журнал, но с нулевой ценой
+        return out
+
     messages = _doc_prompt(question, aspects, doc, text, mode, cfg)
     res: dict = {}
     try:
@@ -622,6 +637,11 @@ def analyze_doc(question: str, doc: dict, aspects: list[str], cfg: dict,
         "stats": stats,
     }
     _log(user, question, out)
+    if not out.get("error"):
+        cache_put(key, {k: out[k] for k in
+                        ("source", "doc_id", "title", "sections", "best_cos",
+                         "relevant", "summary", "findings", "reason", "raw_missing_json",
+                         "stats", "mode")})
     return out
 
 
@@ -827,6 +847,176 @@ def _aspects_from_results(results: list[dict]) -> list[str]:
     return out[:8]
 
 
+# --------------------------------------------------- кэш субагентов и прогоны
+
+# Кэш результата анализа ОДНОГО документа: файл на ключ, без общей блокировки —
+# субагенты работают параллельно и пишут разные файлы. Ключ включает текст документа,
+# модель и шаблон промпта, поэтому переиндексация или правка промпта инвалидируют
+# кэш сами, без ручной очистки.
+
+def _run_dir() -> Path:
+    path = Path(config.KB_DIR) / "analysis"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _cache_dir() -> Path:
+    path = Path(config.KB_DIR) / "cache" / "analysis_docs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha1((text or "").encode("utf-8", "replace")).hexdigest()
+
+
+def _doc_cache_key(question: str, doc: dict, text: str, model: str, cfg: dict) -> str:
+    """Ключ кэша: вопрос + документ + ЕГО ТЕКСТ + модель + шаблон промпта.
+
+    Хеш текста, а не doc_id: после переиндексации документ с тем же ключом может
+    содержать другой текст, и старый анализ к нему не относится.
+    """
+    prompt = str((cfg.get("prompt") or {}).get("doc") or "")
+    raw = "\x1f".join([_sha(" ".join((question or "").lower().split())),
+                       str(doc.get("source") or ""), str(doc.get("doc_id") or ""),
+                       _sha(text), str(model), _sha(prompt)])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def cache_get(key: str) -> dict | None:
+    path = _cache_dir() / f"{key}.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def cache_put(key: str, payload: dict) -> None:
+    path = _cache_dir() / f"{key}.json"
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return
+    cache_gc()
+
+
+def cache_gc(limit: int | None = None) -> dict:
+    """Кэш в разумных размерах: старые файлы удаляем по mtime."""
+    cfg = settings()
+    limit = int(limit or cfg.get("cache_max_docs") or 3000)
+    files = sorted(_cache_dir().glob("*.json"), key=lambda p: p.stat().st_mtime)
+    removed = 0
+    for path in (files[:-limit] if len(files) > limit else []):
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return {"files": len(files) - removed, "removed": removed}
+
+
+def cache_stats() -> dict:
+    files = list(_cache_dir().glob("*.json"))
+    size = sum(p.stat().st_size for p in files)
+    return {"docs": len(files), "mb": round(size / 1048576, 2),
+            "dir": str(_cache_dir()), "runs_dir": str(_run_dir()),
+            "runs": len(list(_run_dir().glob("*.json")))}
+
+
+# ------------------------------------------------------------------ прогоны
+
+def save_run(question: str, plan: dict, result: dict, *, run_id: str | None = None) -> str:
+    """Кладёт прогон на диск: отчёт можно пересобрать, не платя за анализ снова."""
+    run_id = run_id or f"{time.strftime('%Y%m%d_%H%M%S')}_{_sha(question)[:6]}"
+    payload = {
+        "id": run_id,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "question": question,
+        "aspects": result.get("aspects") or [],
+        "plan": {"docs": plan.get("docs") or [], "by_source": plan.get("by_source") or {},
+                 "manual_selection": plan.get("manual_selection", False),
+                 "filters": plan.get("filters") or {}},
+        "results": result.get("results") or [],
+        "report": result.get("report") or "",
+        "report_fallback": result.get("report_fallback") or "",
+        "report_error": result.get("report_error") or "",
+        "report_model": (result.get("synth_stats") or {}).get("model") or "",
+        "totals": result.get("totals") or {},
+        "estimate": result.get("estimate") or {},
+        "elapsed": result.get("elapsed"),
+        "parallelism": result.get("parallelism"),
+    }
+    path = _run_dir() / f"{run_id}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+    return run_id
+
+
+def list_runs(limit: int = 20) -> list[dict]:
+    """Последние прогоны: дата, вопрос, документов, стоимость, длина отчёта."""
+    out = []
+    for path in sorted(_run_dir().glob("*.json"), key=lambda p: p.stat().st_mtime,
+                       reverse=True)[:limit]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        out.append({"id": data.get("id") or path.stem,
+                    "ts": data.get("ts"), "question": data.get("question"),
+                    "docs": len(data.get("results") or []),
+                    "report_len": len(data.get("report") or ""),
+                    "cost_usd": (data.get("totals") or {}).get("cost_usd"),
+                    "model": data.get("report_model") or ""})
+    return out
+
+
+def load_run(run_id: str) -> dict:
+    if not re.fullmatch(r"[0-9A-Za-z_.-]+", str(run_id or "")):
+        raise ValueError("плохой идентификатор прогона")
+    path = _run_dir() / f"{run_id}.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"прогон {run_id} не найден в {_run_dir()}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def resynth(run_id: str, *, model: str | None = None, cfg: dict | None = None,
+            user: dict | None = None) -> dict:
+    """Пересобрать отчёт сохранённого прогона — без повторного анализа документов.
+
+    Платится один вызов сводки. Нужно, когда отчёт вышел пустым/оборванным, когда
+    нужна другая модель или после правки шаблона `analysis.prompt.synth`.
+    """
+    cfg = dict(cfg or settings())
+    if model:
+        cfg["synth_model"] = model
+    run = load_run(run_id)
+    results = run.get("results") or []
+    summary = synth(run.get("question") or "", run.get("plan") or {}, results, cfg, user=user)
+    run["report"] = summary.get("report") or ""
+    run["report_fallback"] = summary.get("fallback") or ""
+    run["report_error"] = summary.get("error") or ""
+    run["report_model"] = (summary.get("stats") or {}).get("model") or ""
+    run["synth_stats"] = summary.get("stats") or {}
+    run["resynth"] = run.get("resynth") or []
+    run["resynth"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                           "model": run["report_model"],
+                           "cost_usd": (summary.get("stats") or {}).get("cost_usd")})
+    path = _run_dir() / f"{run_id}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(run, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+    return {"id": run_id, "report": run["report"], "report_model": run["report_model"],
+            "report_fallback": run["report_fallback"], "report_error": run["report_error"],
+            "stats": summary.get("stats") or {},
+            "rejected": summary.get("rejected") or [],
+            "analyzed": summary.get("analyzed")}
+
+
 # --------------------------------------------------------------------- запуск
 
 def _emitter(emit):
@@ -842,7 +1032,8 @@ def _emitter(emit):
 
 def run(question: str, *, plan: dict | None = None, top_docs: int | None = None,
         sources=None, parallelism: int | None = None, aspects: list[str] | None = None,
-        emit=None, user: dict | None = None, **filter_kw) -> dict:
+        emit=None, user: dict | None = None, no_cache: bool = False,
+        **filter_kw) -> dict:
     """Полный цикл: скрининг → параллельный анализ документов → сводный отчёт.
 
     `plan` можно передать готовым (панель сначала показывает смету и спрашивает
@@ -855,6 +1046,8 @@ def run(question: str, *, plan: dict | None = None, top_docs: int | None = None,
         cfg["parallelism"] = parallelism
     if aspects:
         cfg["aspects"] = aspects
+    if no_cache:
+        cfg["no_cache"] = True
     send = _emitter(emit)
     started = time.monotonic()
 
@@ -911,13 +1104,16 @@ def run(question: str, *, plan: dict | None = None, top_docs: int | None = None,
     totals["cost_usd"] = round(totals["cost_usd"], 4)
     totals["seconds"] = round(totals["seconds"], 1)
 
+    cached_n = len([r for r in results if r.get("cached")])
     out = {
         "question": question,
         "plan": plan,
         "results": results,
+        "cached": cached_n,
         "report": summary.get("report") or "",
         "report_error": summary.get("error") or "",
         "report_fallback": summary.get("fallback") or "",
+        "synth_stats": summary.get("stats") or {},
         "aspects": summary.get("aspects") or aspects_list,
         "rejected": [{"title": r.get("title"), "source": r.get("source"),
                       "reason": r.get("reason") or r.get("summary")} for r in summary.get("rejected") or []],
@@ -927,6 +1123,11 @@ def run(question: str, *, plan: dict | None = None, top_docs: int | None = None,
         "elapsed": round(time.monotonic() - started, 1),
         "parallelism": parallel,
     }
+    # прогон на диск: отчёт пересобирается без повторного анализа документов
+    try:
+        out["run_id"] = save_run(question, plan, out)
+    except Exception as exc:                      # noqa: BLE001 — сохранение не должно ломать выдачу
+        out["run_save_error"] = f"{type(exc).__name__}: {exc}"
     send("answer", out)
     return out
 
@@ -966,7 +1167,10 @@ def stats_table(result: dict) -> str:
     rows = [("документ", "релев.", "ток.вх", "ток.вых", "с", "$")]
     for res in result.get("results") or []:
         stats = res.get("stats") or {}
-        rows.append((f"[{res.get('source')}] {str(res.get('title'))[:44]}",
+        title = f"[{res.get('source')}] {str(res.get('title'))[:44]}"
+        if res.get("cached"):
+            title += " (кэш)"
+        rows.append((title,
                      "да" if res.get("relevant") else ("нет" if res.get("relevant") is False
                                                         else ("ошибка" if res.get("error") else "—")),
                      str(stats.get("tokens_in") or 0), str(stats.get("tokens_out") or 0),
