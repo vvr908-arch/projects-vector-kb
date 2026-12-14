@@ -352,7 +352,7 @@ function coverageBlock(data) {
 
 // ------------------------------------------------------------------ сообщения
 
-function pushUser(text) {
+export function pushUser(text) {
   const thread = $('#thread');
   const msg = el('div', 'msg user');
   msg.appendChild(el('span', 'who', 'Вопрос · ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })));
@@ -361,7 +361,7 @@ function pushUser(text) {
   thread.scrollTop = thread.scrollHeight;
 }
 
-function pushBot() {
+export function pushBot() {
   const thread = $('#thread');
   const msg = el('div', 'msg bot');
   msg.appendChild(el('span', 'who', 'Поиск'));
@@ -371,7 +371,7 @@ function pushBot() {
   return msg;
 }
 
-function setWho(msg, text) {
+export function setWho(msg, text) {
   const who = msg.querySelector('.who');
   if (who) who.textContent = text;
 }
@@ -387,7 +387,7 @@ function planNote(plan) {
   return bits.length ? ' · ' + bits.join(' · ') : '';
 }
 
-function stageLine(msg, label) {
+export function stageLine(msg, label) {
   const wrap = el('div', 'bubble');
   const line = el('div', 'stage');
   line.innerHTML = '<span class="spin"></span><span>' + escapeHtml(label) + '</span>';
@@ -403,7 +403,7 @@ function splitAuthorList(value) {
   return (value || '').split(',').map((s) => s.trim()).filter(Boolean);
 }
 
-function currentParams(query, k) {
+export function currentParams(query, k) {
   // все корпуса — это отсутствие фильтра: с явным списком всех source гибридный поиск
   // уходит в «почтовый» режим и перестаёт опираться на коды ЧТЗ/ФР
   const all = state.sources.length > 0 && state.selected.size >= state.sources.length;

@@ -553,6 +553,164 @@ def save_research_settings(payload: dict) -> dict:
     return research_settings()
 
 
+def analysis_settings() -> dict:
+    """Настройки режима «анализ» в нормализованном виде (профиль → умолчания).
+
+    Числа приводятся к int/float, списки — к спискам строк, промпты и таблица цен
+    достраиваются умолчаниями: панель может сохранить только изменённые ключи.
+    """
+    defaults = _pc.DEFAULTS.get("analysis") or {}
+    conf = _pc.get("analysis") or {}
+    out = {**defaults, **(conf if isinstance(conf, dict) else {})}
+
+    prompts = dict(defaults.get("prompt") or {})
+    if isinstance(out.get("prompt"), dict):
+        for key, value in out["prompt"].items():
+            if str(value or "").strip():
+                prompts[str(key)] = str(value)
+
+    prices = dict(defaults.get("prices") or {})
+    if isinstance(out.get("prices"), dict):
+        for model, row in out["prices"].items():
+            if isinstance(row, dict):
+                prices[str(model)] = dict(row)
+
+    def as_list(key: str) -> list[str]:
+        raw = out.get(key)
+        if isinstance(raw, str):
+            raw = re.split(r"[,;\n]+", raw)
+        if not isinstance(raw, (list, tuple)):
+            raw = defaults.get(key) or []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def num(key: str, default):
+        raw = out.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            return type(default)(raw)
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "enabled": _as_bool(out.get("enabled"), True),
+        "top_docs": max(1, num("top_docs", 30)),
+        "max_sources": max(1, num("max_sources", 8)),
+        "per_source_k": max(1, num("per_source_k", 8)),
+        "threshold": min(0.95, max(0.0, float(num("threshold", 0.42)))),
+        "multilingual": _as_bool(out.get("multilingual"), True),
+        "languages": as_list("languages") or ["en", "ru"],
+        "max_langs": max(0, num("max_langs", 2)),
+        "sections_for_full_doc": max(1, num("sections_for_full_doc", 2)),
+        "full_doc_sources": as_list("full_doc_sources"),
+        "doc_max_chars": max(2000, num("doc_max_chars", 60000)),
+        "parallelism": min(8, max(1, num("parallelism", 4))),
+        "max_tokens": max(300, num("max_tokens", 1400)),
+        "synth_max_tokens": max(500, num("synth_max_tokens", 8000)),
+        "seconds_per_doc": max(3.0, float(num("seconds_per_doc", 25.0))),
+        "model": str(out.get("model") or "").strip(),
+        "synth_model": str(out.get("synth_model") or "").strip(),
+        "aspects": as_list("aspects"),
+        "prices": prices,
+        "prompt": prompts,
+    }
+
+
+def save_analysis_settings(payload: dict) -> dict:
+    """Сохранить настройки анализа в `project.yaml` (скаляры построчно, блоки — подблоками)."""
+    if not isinstance(payload, dict):
+        raise ValueError("ожидается объект с настройками анализа")
+    current = analysis_settings()
+    merged = dict(current)
+
+    for key in ("enabled", "multilingual"):
+        if payload.get(key) is not None:
+            merged[key] = _as_bool(payload[key])
+            _pc.set_value(f"analysis.{key}", merged[key])
+    for key, cast in (("top_docs", int), ("max_sources", int), ("per_source_k", int),
+                      ("max_langs", int), ("sections_for_full_doc", int),
+                      ("doc_max_chars", int), ("parallelism", int), ("max_tokens", int),
+                      ("synth_max_tokens", int)):
+        raw = payload.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            value = cast(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"analysis.{key}: ожидается целое число, получено {raw!r}")
+        if value < 1:
+            raise ValueError(f"analysis.{key}: значение должно быть положительным")
+        _pc.set_value(f"analysis.{key}", value)
+        merged[key] = value
+    for key in ("threshold", "seconds_per_doc"):
+        raw = payload.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"analysis.{key}: ожидается число, получено {raw!r}")
+        if value <= 0:
+            raise ValueError(f"analysis.{key}: значение должно быть положительным")
+        if value.is_integer():
+            value = int(value)
+        _pc.set_value(f"analysis.{key}", value)
+        merged[key] = value
+    for key in ("model", "synth_model"):
+        if payload.get(key) is not None:
+            value = str(payload[key]).strip()
+            _pc.set_value(f"analysis.{key}", value)
+            merged[key] = value
+    for key in ("languages", "aspects"):
+        if payload.get(key) is None:
+            continue
+        raw = payload[key]
+        if isinstance(raw, str):
+            raw = re.split(r"[,;\n]+", raw)
+        clean = [str(x).strip() for x in raw if str(x).strip()]
+        if key == "languages" and not clean:
+            raise ValueError("analysis.languages: список языков пуст")
+        _pc.set_value(f"analysis.{key}", clean)
+        merged[key] = clean
+
+    prompts = payload.get("prompt")
+    if isinstance(prompts, dict) and prompts:
+        block = dict(merged.get("prompt") or {})
+        for key in ("doc", "synth"):
+            if prompts.get(key) is None:
+                continue
+            text = str(prompts[key]).strip()
+            if not text:
+                raise ValueError(f"analysis.prompt.{key}: пустой шаблон")
+            block[key] = text
+        _pc.set_blocks([("analysis", "prompt", block)])
+        merged["prompt"] = block
+
+    prices = payload.get("prices")
+    if isinstance(prices, dict) and prices:
+        block = dict(merged.get("prices") or {})
+        for model, row in prices.items():
+            if not isinstance(row, dict):
+                raise ValueError(f"analysis.prices.{model}: ожидается объект in/out/cache")
+            clean = {}
+            for field in ("in", "out", "cache"):
+                if row.get(field) is None:
+                    continue
+                try:
+                    clean[field] = float(row[field])
+                except (TypeError, ValueError):
+                    raise ValueError(f"analysis.prices.{model}.{field}: ожидается число")
+            if not clean:
+                continue
+            block[str(model)] = {**(block.get(str(model)) or {}), **clean}
+        _pc.set_blocks([("analysis", "prices", block)])
+        merged["prices"] = block
+
+    _pc.reload()
+    return analysis_settings()
+
+
+
 def api_key() -> str:
     """Ключ провайдера: окружение → .env проекта → резервное имя (совместимость)."""
     primary = (_prov.get("api_key_env") or "KB_API_KEY").strip()

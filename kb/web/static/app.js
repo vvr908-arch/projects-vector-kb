@@ -6,6 +6,7 @@ import { initTree, renderTreePanel, activateTab } from './tree.js';
 import { initSources, openSourceDialog, loadRegistry, refreshSources } from './sources.js';
 import { initJobs } from './jobs.js';
 import { initSetup } from './setup.js';
+import { initAnalysis } from './analysis.js';
 
 // ------------------------------------------------------------------ тема
 
@@ -1126,6 +1127,7 @@ async function boot() {
   initSubFilter();
   initDocFilter();
   initChat();
+  initAnalysis();          // кнопки «Заполнить фильтр по запросу» и «Анализ подобранных документов»
   initTree();
   initSources();
   initJobs();

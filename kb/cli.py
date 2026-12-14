@@ -588,6 +588,53 @@ def cmd_research(args) -> None:
     print(f"\nвсего {round((time.time() - t0) * 1000)} мс")
 
 
+def cmd_analysis(args) -> None:
+    """Режим «анализ»: скрининг по источникам → параллельный анализ документов → отчёт."""
+    from . import analysis as analysis_mod
+    t0 = time.time()
+    params = {k: v for k, v in _search_params(args).items()
+              if k in _RESEARCH_KEYS + ("under", "author_role")}
+    try:
+        plan = analysis_mod.screen(args.query, top_docs=args.top,
+                                   threshold=args.threshold,
+                                   sources=args.sources.split(",") if args.sources else None,
+                                   **params)
+    except Exception as e:      # noqa: BLE001 — режим выключен / нет индекса
+        print(f"скрининг не выполнен ({type(e).__name__}: {e}).")
+        return
+    if args.json and args.plan_only:
+        print(json.dumps(plan, ensure_ascii=False, indent=2, default=str))
+        return
+    print(analysis_mod.format_plan(plan))
+    if args.plan_only:
+        return
+    if not plan.get("docs"):
+        return
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("\nбез --yes в неинтерактивном запуске анализ не начинаю.")
+            return
+        answer = input("\nзапустить анализ этих документов? [y/N] ").strip().lower()
+        if answer not in ("y", "yes", "д", "да"):
+            print("отменено, ничего не потрачено (кроме скрининга).")
+            return
+    try:
+        result = analysis_mod.run(args.query, plan=plan, aspects=args.aspects,
+                                  parallelism=args.parallel, **params)
+    except Exception as e:      # noqa: BLE001
+        print(f"анализ не выполнен ({type(e).__name__}: {e}).")
+        return
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return
+    print()
+    print(analysis_mod.format_report(result))
+    print(f"\nвсего {round((time.time() - t0) * 1000)} мс, "
+          f"оценка была {result.get('estimate', {}).get('seconds')} с / "
+          f"${result.get('estimate', {}).get('cost_usd')}, "
+          f"факт ${(result.get('totals') or {}).get('cost_usd')}")
+
+
 def cmd_usage(args) -> None:
     con = store.connect()
     store.init_schema(con)
@@ -942,6 +989,25 @@ def main(argv=None) -> int:
     rs.add_argument("--no-translate-quotes", dest="translate_quotes", action="store_const",
                     const=False, default=None, help="цитаты в оригинале")
     rs.set_defaults(func=cmd_research)
+
+    an = sub.add_parser("analysis", aliases=["анализ"],
+                        help="режим «анализ»: скрининг по источникам → параллельный анализ "
+                             "каждого документа → сводный отчёт (дорого, со сметой и подтверждением)")
+    an.add_argument("query", help="что именно надо выяснить по корпусу (исследовательский вопрос)")
+    _add_search_args(an, batch=False)
+    an.add_argument("--top", type=int, default=None,
+                    help="сколько документов анализировать (по умолчанию analysis.top_docs)")
+    an.add_argument("--sources", help="источники через запятую (по умолчанию все, что есть в базе)")
+    an.add_argument("--parallel", type=int, default=None,
+                    help="одновременных вызовов модели (по умолчанию analysis.parallelism)")
+    an.add_argument("--aspects", nargs="+", default=None,
+                    help="аспекты анализа через пробел (по умолчанию из профиля/находок)")
+    an.add_argument("--yes", action="store_true",
+                    help="не спрашивать подтверждение после сметы (для скриптов и cron)")
+    an.add_argument("--plan-only", action="store_true",
+                    help="только скрининг и смета: список документов, время и стоимость")
+    an.add_argument("--json", action="store_true", help="машинный вывод")
+    an.set_defaults(func=cmd_analysis)
 
     args = ap.parse_args(argv)
     if getattr(args, "embed", None):

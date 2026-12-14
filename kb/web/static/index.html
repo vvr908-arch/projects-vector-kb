@@ -141,6 +141,22 @@
             </div>
           </span>
           <span class="chipsel docs" id="docChips"></span>
+          <!-- Режим «Анализ» — два отдельных шага: сначала подбор документов в фильтр,
+               потом анализ именно того, что в фильтре осталось (решение пользователя). -->
+          <span class="anbtns" id="anBtns">
+            <button class="btn tiny" id="anScreen"
+                    title="Многоязычный поиск по каждому источнику с текущими фильтрами: заполнить отбор документов и показать смету анализа">
+              <span class="ico">◎</span> Заполнить фильтр по запросу
+            </button>
+            <button class="btn tiny ghost" id="anRun"
+                    title="Углублённый анализ: каждый документ из отбора уходит в модель целиком, параллельно; в конце — сводный отчёт по аспектам">
+              <span class="ico">∑</span> Анализ подобранных документов
+            </button>
+            <label class="ankeep" title="Документы, которые вы добавили в отбор руками, остаются в нём, даже если поиск их не нашёл">
+              <input type="checkbox" id="anKeep" checked> сохранять добавленные вручную
+            </label>
+          </span>
+
           <input class="inp" id="authorInp" list="authorList" placeholder="участник / отправитель"
                  autocomplete="off" title="Фильтр по автору сообщения: имя из списка или часть имени">
           <select class="sel" id="roleSel"

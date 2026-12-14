@@ -1,0 +1,260 @@
+// Режим «Анализ»: две отдельные кнопки в строке фильтров.
+//
+//   1. «Заполнить фильтр по запросу» — многоязычный скрининг по каждому источнику
+//      с текущими фильтрами панели. Результат кладётся В ОТБОР документов (тот же
+//      фильтр ◻, что набирается в дереве), показывается список и смета. Ни одного
+//      платного вызова модели на этом шаге нет.
+//   2. «Анализ подобранных документов» — в модель уходит ровно то, что осталось в
+//      отборе: каждый документ целиком, отдельным вызовом, параллельно. В конце —
+//      сводный отчёт по аспектам и список рассмотренных, но нерелевантных документов.
+//
+// Опция «сохранять добавленные вручную»: при заполнении фильтра документы, которые
+// пользователь выбрал сам, остаются, даже если поиск их не нашёл. Снятая галочка —
+// фильтр заменяется результатом поиска целиком.
+import {
+  $, api, qs, state, el, toast, nfmt, errorBlock, escapeHtml, renderRich
+} from './util.js';
+import { currentParams, pushBot, setWho, stageLine } from './chat.js';
+
+let es = null;
+
+const query = () => ($('#q') ? $('#q').value : '').trim();
+
+function keepManual() {
+  const box = $('#anKeep');
+  return box ? box.checked : true;
+}
+
+const money = (n) => '$' + Number(n || 0).toFixed(4);
+
+function stageText(pending, text) {
+  if (!pending || !pending.parentElement) return;
+  const line = pending.querySelector('.stage span:last-child');
+  if (line) line.textContent = text;
+}
+
+// --------------------------------------------------------------- шаг 1: скрининг
+
+function fillDocs(list, keep) {
+  if (!keep) state.docs.clear();
+  for (const it of list || []) {
+    if (!it || !it.key) continue;
+    state.docs.set(it.key, {
+      source: String(it.source || ''),
+      docId: String(it.doc_id == null ? '' : it.doc_id),
+      title: String(it.title || '')
+    });
+  }
+  // плашки отбора и подсветка дерева перерисовываются по этому событию (app.js/tree.js)
+  document.dispatchEvent(new CustomEvent('kb:docs-changed'));
+  return state.docs.size;
+}
+
+function planBlock(data) {
+  const box = el('div', 'view-an');
+  const est = data.estimate || {};
+  const docs = data.docs || [];
+  const head = el('div', 'an-head');
+  head.innerHTML = `<b>В отбор добавлено документов: ${docs.length}</b>` +
+    `<div class="mini">кандидатов ${nfmt(data.candidates || 0)} · отброшено по порогу ` +
+    `${nfmt(data.dropped || 0)} · поисков ${nfmt(data.searches || 0)} · ${data.elapsed ?? '—'} с` +
+    `</div>`;
+  box.appendChild(head);
+
+  const estBox = el('div', 'an-est');
+  estBox.innerHTML = `Оценка следующего шага: <b>≈ ${est.seconds ?? '—'} с</b> при параллельности ` +
+    `${est.parallelism ?? '—'}, токенов ≈ ${nfmt(est.tokens_in || 0)} вход / ` +
+    `${nfmt(est.tokens_out || 0)} выход, стоимость ≈ <b>${money(est.cost_usd)}</b>` +
+    `<div class="mini">модель анализа ${escapeHtml(est.model || '')}, сводка ${escapeHtml(est.synth_model || '')}</div>`;
+  box.appendChild(estBox);
+
+  const list = el('div', 'an-list');
+  docs.forEach((it, i) => {
+    const row = el('div', 'an-row');
+    const sections = (it.sections || []).join(', ') || '—';
+    row.innerHTML = `<span class="n">${i + 1}</span>` +
+      `<span class="ttl" title="${escapeHtml(it.title || '')}">${escapeHtml(it.title || it.doc_id || '')}</span>` +
+      `<span class="src">${escapeHtml(it.source || '')}</span>` +
+      `<span class="mini sec" title="${escapeHtml(sections)}">${escapeHtml(sections)}</span>` +
+      `<span class="mini num">cos ${it.best_cos ?? '—'} · фрагм. ${it.hits ?? 0}</span>`;
+    list.appendChild(row);
+  });
+  box.appendChild(list);
+  box.appendChild(el('div', 'mini an-hint',
+    'Документы лежат в отборе ◻ — лишние уберите в дереве или в панели отбора, ' +
+    'нужные добавьте там же, затем нажмите «Анализ подобранных документов».'));
+  return box;
+}
+
+async function screen() {
+  const q = query();
+  if (!q) { toast('сначала введите запрос в поле поиска'); return; }
+  const btn = $('#anScreen');
+  const label = btn.innerHTML;
+  btn.disabled = true;
+  btn.textContent = 'подбираю документы…';
+  const msg = pushBot();
+  setWho(msg, 'анализ · подбор документов');
+  const pending = stageLine(msg, 'многоязычный поиск по источникам…');
+  try {
+    const params = { ...currentParams(q, state.k), keep: keepManual() ? 1 : 0 };
+    const data = await api('/api/analysis/screen?' + qs(params));
+    if (pending.parentElement) pending.remove();
+    const total = fillDocs(data.docs, keepManual());
+    const fromSearch = (data.docs || []).length;
+    setWho(msg, `анализ · отбор: ${total} документов` +
+      (total > fromSearch ? ` (${total - fromSearch} были добавлены вручную)` : ''));
+    msg.appendChild(planBlock(data));
+    for (const note of data.failed || []) {
+      msg.appendChild(el('div', 'mini an-warn', note));
+    }
+    $('#thread').scrollTop = $('#thread').scrollHeight;
+  } catch (e) {
+    if (pending.parentElement) pending.remove();
+    msg.appendChild(errorBlock(String((e && e.message) || e)));
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = label;
+  }
+}
+
+// ------------------------------------------------------- шаг 2: анализ отбора
+
+function statsTable(results) {
+  const table = el('table', 'an-stats');
+  const head = '<thead><tr><th>документ</th><th>релев.</th><th>ток. вх</th>' +
+    '<th>ток. вых</th><th>время, с</th><th>$</th></tr></thead>';
+  const rows = (results || []).map((r) => {
+    const s = r.stats || {};
+    const mark = r.relevant === true ? 'да' : r.relevant === false ? 'нет'
+      : (r.error ? 'ошибка' : '—');
+    return '<tr>' +
+      `<td>${escapeHtml(String(r.title || r.doc_id || '').slice(0, 70))}` +
+      ` <span class="mini">${escapeHtml(r.source || '')}</span></td>` +
+      `<td class="c${mark === 'нет' ? ' no' : ''}">${mark}</td>` +
+      `<td class="num">${nfmt(s.tokens_in || 0)}</td>` +
+      `<td class="num">${nfmt(s.tokens_out || 0)}</td>` +
+      `<td class="num">${s.seconds ?? '—'}</td>` +
+      `<td class="num">${money(s.cost_usd)}</td></tr>`;
+  }).join('');
+  table.innerHTML = head + '<tbody>' + rows + '</tbody>';
+  return table;
+}
+
+function run() {
+  const q = query();
+  if (!q) { toast('нужен запрос: по нему модель решает, есть ли в документе ответ'); return; }
+  const keys = Array.from(state.docs ? state.docs.keys() : []);
+  if (!keys.length) {
+    toast('отбор пуст: сначала «Заполнить фильтр по запросу» или добавьте документы в дереве (◻)');
+    return;
+  }
+  if (es) { es.close(); es = null; }
+  const msg = pushBot();
+  setWho(msg, `анализ · ${keys.length} документов`);
+  const pending = stageLine(msg, 'готовлю документы из отбора…');
+  const params = { q, docs: keys, parallel: state.anParallel || '' };
+  const stream = new EventSource('/api/analysis/stream?' + qs(params));
+  es = stream;
+
+  stream.addEventListener('stage', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.stage === 'screen') stageText(pending, 'читаю документы из отбора…');
+    else if (d.stage === 'analysis') {
+      stageText(pending, `анализирую ${d.docs} документов параллельно (${d.parallelism} сразу)…`);
+    } else if (d.stage === 'synth') stageText(pending, 'свожу результаты в единый отчёт…');
+  });
+
+  stream.addEventListener('progress', (ev) => {
+    const d = JSON.parse(ev.data);
+    stageText(pending, `проанализировано ${d.i}/${d.n}: ${String(d.doc || '').slice(0, 60)}`);
+  });
+
+  stream.addEventListener('doc', (ev) => {
+    const d = JSON.parse(ev.data);
+    const s = d.stats || {};
+    let box = msg.querySelector('.an-live');
+    if (!box) { box = el('div', 'an-live'); msg.appendChild(box); }
+    const row = el('div', 'an-live-row');
+    const mark = d.relevant === false ? '✗' : (d.relevant ? '✓' : '·');
+    row.innerHTML = `<span class="mk">${mark}</span>` +
+      `<span class="ttl">${escapeHtml(String(d.title || d.doc_id || '').slice(0, 70))}</span>` +
+      `<span class="mini">${escapeHtml(d.source || '')} · ${s.seconds ?? '—'} с · ` +
+      `${nfmt(s.tokens_in || 0)}→${nfmt(s.tokens_out || 0)} ток. · ${money(s.cost_usd)}</span>`;
+    box.appendChild(row);
+    $('#thread').scrollTop = $('#thread').scrollHeight;
+  });
+
+  stream.addEventListener('answer', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (pending.parentElement) pending.remove();
+    const live = msg.querySelector('.an-live');
+    if (live) live.remove();
+    if (d.error) {
+      msg.appendChild(errorBlock(String(d.error)));
+    } else {
+      if (d.report) {
+        const rep = el('div', 'view-answer');
+        rep.innerHTML = renderRich(d.report);
+        msg.appendChild(rep);
+      }
+      msg.appendChild(statsTable(d.results));
+      if ((d.rejected || []).length) {
+        const rej = el('div', 'an-rejected');
+        rej.innerHTML = '<b>Рассмотрены и признаны нерелевантными</b>' +
+          d.rejected.map((r) => `<div class="an-rej-row"><span class="mk">✗</span>` +
+            `${escapeHtml(String(r.title || ''))} <span class="mini">${escapeHtml(r.source || '')} · ` +
+            `${escapeHtml(String(r.reason || 'ответа нет'))}</span></div>`).join('');
+        msg.appendChild(rej);
+      }
+    }
+    const totals = d.totals || {};
+    const results = d.results || [];
+    const rel = results.filter((r) => r.relevant === true).length;
+    setWho(msg, `анализ · релевантны ${rel} из ${results.length} · ${d.elapsed ?? 0} с · ` +
+      `${money(totals.cost_usd)} · токенов ${nfmt(totals.tokens_in || 0)}/${nfmt(totals.tokens_out || 0)}`);
+    $('#thread').scrollTop = $('#thread').scrollHeight;
+  });
+
+  stream.addEventListener('error', (ev) => {
+    // сетевой обрыв приходит без data — его обрабатывает onerror ниже
+    if (!ev.data) return;
+    let message = 'поток анализа прервался';
+    try { message = JSON.parse(ev.data).message || message; } catch (e) { /* не наш кадр */ }
+    stream.close();
+    es = null;
+    if (pending.parentElement) pending.remove();
+    msg.appendChild(errorBlock(message));
+  });
+
+  stream.addEventListener('done', () => {
+    stream.close();
+    es = null;
+  });
+}
+
+export function initAnalysis() {
+  const screenBtn = $('#anScreen');
+  const runBtn = $('#anRun');
+  if (!screenBtn || !runBtn) return;
+  screenBtn.onclick = () => screen();
+  runBtn.onclick = () => run();
+
+  // «Анализ» активен, когда в отборе есть документы; подсказка об этом — в title
+  const sync = () => {
+    const n = state.docs ? state.docs.size : 0;
+    runBtn.classList.toggle('on', n > 0);
+    runBtn.title = n
+      ? `Проанализировать ${n} документов из отбора: каждый целиком, параллельно, со сметой в конце`
+      : 'Сначала заполните отбор: «Заполнить фильтр по запросу» или ◻ в дереве';
+    // подбор документов — общая функция, а не часть «Анализа»: отбор ограничивает
+    // и «Исследование», и обычный поиск, поэтому подсказка говорит об этом прямо
+    screenBtn.title = 'Многоязычный поиск по каждому источнику с текущими фильтрами: ' +
+      'заполнить отбор документов и показать смету. Работает в любом режиме — ' +
+      'отбор ограничивает и «Исследование», и «Фрагменты»' +
+      (n ? ` (сейчас в отборе: ${n}, галочка ниже решает, сохранять ли их)` : '');
+  };
+  document.addEventListener('kb:docs-changed', sync);
+  document.addEventListener('kb:docs-pruned', sync);
+  sync();
+}

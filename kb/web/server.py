@@ -29,8 +29,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .. import (config, embed, enrich_links, exclusions, jobs, overrides,
-                research as research_mod, search, service, setup_check,
+from .. import (analysis as analysis_mod, config, embed, enrich_links, exclusions, jobs,
+                overrides, research as research_mod, search, service, setup_check,
                 source_ingest, source_registry, store)
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -340,6 +340,14 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/research/stream":
                 self._research_stream(qs)
                 return
+            elif path == "/api/analysis/screen":
+                self._analysis_screen(qs)
+            elif path == "/api/analysis/stream":
+                self._analysis_stream(qs)
+                return
+            elif path == "/api/settings/analysis":
+                self._ok(config.analysis_settings())
+
             elif path == "/api/research":
                 args = self._search_args(qs)
                 self._ok(service.research(
@@ -420,6 +428,9 @@ class Handler(BaseHTTPRequestHandler):
                 out = config.save_research_settings(body)
                 service.reset_cache()
                 self._ok(out)
+            elif parsed.path == "/api/settings/analysis":
+                # режим «анализ»: лимиты, модели, цены и промпты — в project.yaml
+                self._ok(config.save_analysis_settings(body))
             elif parsed.path == "/api/ask":
                 self._ok(service.ask(
                     str(body.get("q") or ""),
@@ -808,7 +819,117 @@ class Handler(BaseHTTPRequestHandler):
             _sse_send(self, "error", {"message": f"{type(exc).__name__}: {exc}"})
         _sse_end(self)
 
-    # ----- статика
+    # ----- режим «Анализ»: отдельный скрининг и отдельный анализ отбора
+
+    def _analysis_screen(self, qs) -> None:
+        """Шаг 1 кнопкой «Заполнить фильтр по запросу»: документы + смета, без платных вызовов."""
+        question = (qs.get("q") or [""])[0].strip()
+        if not question:
+            self._err("пустой запрос", 400)
+            return
+        if not analysis_mod.enabled():
+            self._err("режим «анализ» выключен в профиле (analysis.enabled)", 400)
+            return
+        args = self._search_args(qs)
+        top = (qs.get("top") or [None])[0]
+        try:
+            plan = analysis_mod.screen(
+                question, top_docs=int(top) if top else None,
+                **{key: args.get(key) for key in self._FIND_KEYS})
+        except Exception as exc:                   # noqa: BLE001 — текст уйдёт в браузер
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+            self._err(f"скрининг не удался: {type(exc).__name__}: {exc}", 500)
+            return
+        docs = [{"key": f"{doc.get('source')}\x1f{doc.get('doc_id')}",
+                 "source": doc.get("source"), "doc_id": doc.get("doc_id"),
+                 "title": doc.get("title"), "sections": doc.get("sections") or [],
+                 "hits": doc.get("hits"), "best_cos": doc.get("best_cos"),
+                 "chars": doc.get("chars")}
+                for doc in plan.get("docs") or []]
+        self._ok({"question": question, "docs": docs, "estimate": plan.get("estimate") or {},
+                  "by_source": plan.get("by_source") or {},
+                  "candidates": plan.get("candidates"), "searches": plan.get("searches"),
+                  "dropped": plan.get("dropped_below_threshold"),
+                  "elapsed": plan.get("elapsed"), "failed": plan.get("failed") or [],
+                  "threshold": plan.get("threshold")})
+
+    def _analysis_stream(self, qs) -> None:
+        """Шаг 2 кнопкой «Анализ подобранных документов»: SSE по документам из отбора.
+
+        Если пришли `docs` (пары «источник ␟ ключ» из фильтра панели) — скрининга нет
+        вовсе: анализируется ровно то, что пользователь оставил в фильтре. Без `docs`
+        режим сам делает скрининг по запросу (CLI и бот работают так).
+        """
+        question = (qs.get("q") or [""])[0].strip()
+        if not question:
+            self._err("пустой запрос", 400)
+            return
+        if not analysis_mod.enabled():
+            self._err("режим «анализ» выключен в профиле (analysis.enabled)", 400)
+            return
+        args = self._search_args(qs)
+        doc_keys = [d for d in (qs.get("docs") or []) if d.strip()]
+        parallel = (qs.get("parallel") or [None])[0]
+        aspects = [a for a in (qs.get("aspects") or []) if a.strip()]
+
+        _sse_start(self)
+        t0 = time.perf_counter()
+        try:
+            events: queue.Queue = queue.Queue()
+            box: dict = {}
+
+            def _emit(name: str, payload: dict) -> None:
+                events.put((name, payload))
+
+            def _work() -> None:
+                try:
+                    plan = (analysis_mod.plan_from_docs(question, doc_keys, emit=_emit)
+                            if doc_keys else None)
+                    box["result"] = analysis_mod.run(
+                        question, plan=plan, emit=_emit,
+                        parallelism=int(parallel) if parallel else None,
+                        aspects=aspects or None,
+                        **{key: args.get(key) for key in self._FIND_KEYS})
+                except BaseException as exc:       # noqa: BLE001 — текст уйдёт в браузер
+                    box["error"] = exc
+                    box["trace"] = traceback.format_exc()
+                finally:
+                    events.put(("__end__", {}))
+
+            worker = threading.Thread(target=_work, name="kb-analysis", daemon=True)
+            worker.start()
+            waited = 0
+            while True:
+                try:
+                    name, payload = events.get(timeout=2.0)
+                except queue.Empty:
+                    waited += 2
+                    if not _sse_comment(self, f"анализ, {waited} с"):
+                        return                    # клиент ушёл — работу не ждём
+                    continue
+                waited = 0
+                if name == "__end__":
+                    break
+                if not _sse_send(self, name, payload):
+                    return
+            if "error" in box:
+                exc = box["error"]
+                print(box.get("trace") or "", file=sys.stderr, flush=True)
+                _sse_send(self, "error", {"message": f"анализ не удался: "
+                                                     f"{type(exc).__name__}: {exc}"})
+                _sse_end(self)
+                return
+            result = box.get("result") or {}
+            result["total_ms"] = round((time.perf_counter() - t0) * 1000)
+            if _sse_send(self, "answer", result):
+                _sse_send(self, "done", {"ms": result["total_ms"]})
+        except (BrokenPipeError, ConnectionResetError):
+            return                                # браузер закрыл вкладку — это не ошибка
+        except Exception as exc:                  # noqa: BLE001
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+            _sse_send(self, "error", {"message": f"{type(exc).__name__}: {exc}"})
+        _sse_end(self)
+
     def _static(self, rel: str) -> None:
         name = rel.split("?")[0].lstrip("/")
         if not name or ".." in name:
