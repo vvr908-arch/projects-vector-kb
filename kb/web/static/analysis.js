@@ -141,6 +141,37 @@ function statsTable(results) {
   return table;
 }
 
+// Находки по документам: то, что модель вытащила из каждого релевантного документа.
+// Показываем отдельными сворачиваемыми блоками — сводка может быть краткой или вовсе
+// не собраться, а результаты анализа терять нельзя.
+function findingsBlock(results) {
+  const box = el('div', 'an-finds');
+  const rel = (results || []).filter((r) => r.relevant !== false && !r.error
+    && (r.findings || []).length);
+  if (!rel.length) return box;
+  box.appendChild(el('div', 'an-finds-head', 'Находки по документам'));
+  rel.forEach((r) => {
+    const det = document.createElement('details');
+    det.className = 'an-find';
+    const sum = document.createElement('summary');
+    sum.innerHTML = `${escapeHtml(String(r.title || r.doc_id || '').slice(0, 90))}` +
+      ` <span class="mini">${escapeHtml(r.source || '')} · находок ${r.findings.length}` +
+      ` · ${escapeHtml(r.mode || '')}</span>`;
+    det.appendChild(sum);
+    r.findings.forEach((f) => {
+      const row = el('div', 'an-find-row');
+      row.innerHTML = `<span class="asp">${escapeHtml(f.aspect || '—')}</span>` +
+        `<span class="txt">${escapeHtml(f.finding || '')}` +
+        (f.quote ? `<span class="q">«${escapeHtml(String(f.quote).slice(0, 300))}»</span>` : '') +
+        '</span>';
+      det.appendChild(row);
+    });
+    if (r.summary) det.appendChild(el('div', 'mini an-find-sum', r.summary));
+    box.appendChild(det);
+  });
+  return box;
+}
+
 function run() {
   const q = query();
   if (!q) { toast('нужен запрос: по нему модель решает, есть ли в документе ответ'); return; }
@@ -197,7 +228,15 @@ function run() {
         const rep = el('div', 'view-answer');
         rep.innerHTML = renderRich(d.report);
         msg.appendChild(rep);
+      } else {
+        // пустой экран вместо ответа — это и был баг: говорим прямо, что именно не так
+        msg.appendChild(errorBlock(d.report_error
+          || 'сводка не получена: ни один документ не признан релевантным'));
       }
+      if (d.report_fallback) {
+        msg.appendChild(el('div', 'mini an-warn', 'отчёт собран без модели: ' + d.report_fallback));
+      }
+      msg.appendChild(findingsBlock(d.results));
       msg.appendChild(statsTable(d.results));
       if ((d.rejected || []).length) {
         const rej = el('div', 'an-rejected');

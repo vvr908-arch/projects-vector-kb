@@ -621,21 +621,24 @@ def analyze_doc(question: str, doc: dict, aspects: list[str], cfg: dict,
         "raw_missing_json": not bool(data),
         "stats": stats,
     }
-    if user:
-        _log(user, question, out)
+    _log(user, question, out)
     return out
 
 
 def _log(user: dict, question: str, result: dict) -> None:
     """Расход субагента — в общий журнал llm_usage (по нему потом видно, кто сколько сжёг)."""
     stats = result.get("stats") or {}
+    user = user or {}
     try:
         con = store.connect()
         try:
+            prefix = ""
+            if result.get("source") or result.get("doc_id"):
+                prefix = f"[{result.get('source')}:{result.get('doc_id')}] "
             store.log_usage(
                 con, user_id=user.get("user_id"), username=user.get("username"),
                 chat_id=user.get("chat_id"), kind="analysis",
-                question=f"[{result.get('source')}:{result.get('doc_id')}] {question}",
+                question=f"{prefix}{question}",
                 model=stats.get("model"),
                 usage={"prompt_tokens": stats.get("tokens_in"),
                        "completion_tokens": stats.get("tokens_out"),
@@ -707,6 +710,48 @@ def _rejected_text(rejected: list[dict]) -> str:
                      for r in rejected)
 
 
+def _digest(question: str, results: list[dict], aspects: list[str]) -> str:
+    """Отчёт без модели: собирается из находок субагентов.
+
+    Нужен в двух случаях, и оба реальные: (1) релевантных документов не нашлось —
+    звать модель не над чем, а отчёт всё равно обязателен («смотрели, ответа нет»);
+    (2) модель вернула пустой ответ (обрыв, лимит) — результат анализа не должен
+    пропадать из выдачи из-за одного неудачного вызова.
+    """
+    by_aspect: dict[str, list[tuple[str, dict, dict]]] = {}
+    for res in results:
+        if res.get("error") or res.get("relevant") is False:
+            continue
+        for finding in res.get("findings") or []:
+            aspect = str(finding.get("aspect") or "").strip() or "без аспекта"
+            by_aspect.setdefault(aspect, []).append((str(res.get("title") or res.get("doc_id")), res, finding))
+    lines = [f"# Отчёт по вопросу: «{question}»", ""]
+    if not by_aspect:
+        lines.append("По вопросу не нашлось ни одного документа с ответом: "
+                     "все рассмотренные материалы признаны нерелевантными.")
+        lines.append("")
+    order = [a for a in aspects if a in by_aspect] + [a for a in by_aspect if a not in aspects]
+    for aspect in order:
+        lines.append(f"## {aspect}")
+        for title, res, finding in by_aspect[aspect]:
+            text = str(finding.get("finding") or "").strip()
+            quote = str(finding.get("quote") or "").strip()
+            lines.append(f"- [{title}] ({res.get('source')}): {text}"
+                         + (f" — «{quote[:300]}»" if quote else ""))
+        lines.append("")
+    rejected = [r for r in results if r.get("relevant") is False]
+    errors = [r for r in results if r.get("error")]
+    if rejected or errors:
+        lines.append("## Рассмотрены и признаны нерелевантными")
+        for res in rejected:
+            lines.append(f"- [{res.get('title')}] ({res.get('source')}): "
+                         f"{res.get('reason') or res.get('summary') or 'ответа нет'}")
+        for res in errors:
+            lines.append(f"- [{res.get('title')}] ({res.get('source')}): "
+                         f"анализ не удался — {res.get('error')}")
+    return "\n".join(lines).strip()
+
+
 def synth(question: str, plan: dict, results: list[dict], cfg: dict,
           *, user: dict | None = None) -> dict:
     """Фаза 3: единый отчёт по аспектам + список отклонённых документов."""
@@ -717,18 +762,32 @@ def synth(question: str, plan: dict, results: list[dict], cfg: dict,
         aspects = _aspects_from_results(results)
     rejected = [r for r in results if r.get("relevant") is False]
     ok = [r for r in results if r.get("relevant") is not False and not r.get("error")]
+    if not ok:
+        # звать модель не над чем: все документы отклонены или упали. Отчёт собираем
+        # локально — пользователь должен увидеть результат, а не пустоту
+        return {"report": _digest(question, results, aspects), "error": "",
+                "stats": {"model": "", "seconds": round(time.monotonic() - started, 1),
+                          "tokens_in": 0, "tokens_out": 0, "cached": 0, "cost_usd": 0.0},
+                "aspects": aspects, "rejected": rejected, "analyzed": 0,
+                "fallback": "нет релевантных документов"}
     lang = config.synth_language()
     messages = _synth_prompt(question, aspects, ok + [r for r in results if r.get("error")],
                              rejected, cfg, lang)
     res: dict = {}
     try:
-        res = _chat(messages, model=model, max_tokens=int(cfg.get("synth_max_tokens") or 4000))
+        res = _chat(messages, model=model, max_tokens=int(cfg.get("synth_max_tokens") or 8000))
         report = (res.get("content") or "").strip()
         error = ""
     except Exception as exc:                      # noqa: BLE001
         report = ""
         error = f"{type(exc).__name__}: {exc}"
+    fallback = ""
+    if not report:
+        # пустой ответ модели — не повод отдавать пустую выдачу
+        report = _digest(question, results, aspects)
+        fallback = error or "модель вернула пустой ответ"
     usage = res.get("usage_total") or res.get("usage") or {}
+
     details = usage.get("prompt_tokens_details") or {}
     stats = {"model": res.get("model") or model,
              "seconds": round(time.monotonic() - started, 1),
@@ -736,23 +795,8 @@ def synth(question: str, plan: dict, results: list[dict], cfg: dict,
              "tokens_out": int(usage.get("completion_tokens") or 0),
              "cached": int(details.get("cached_tokens") or 0),
              "cost_usd": call_cost(res.get("model") or model, usage)}
-    if user:
-        try:
-            con = store.connect()
-            try:
-                store.log_usage(con, user_id=user.get("user_id"), username=user.get("username"),
-                                chat_id=user.get("chat_id"), kind="analysis",
-                                question=f"[сводка] {question}", model=stats["model"],
-                                usage={"prompt_tokens": stats["tokens_in"],
-                                       "completion_tokens": stats["tokens_out"],
-                                       "prompt_tokens_details": {"cached_tokens": stats["cached"]},
-                                       "cost": stats["cost_usd"]},
-                                elapsed=stats["seconds"])
-            finally:
-                con.close()
-        except Exception:                          # noqa: BLE001
-            pass
-    return {"report": report, "error": error, "stats": stats,
+    _log(user, f"[сводка] {question}", {"stats": stats})
+    return {"report": report, "error": error, "stats": stats, "fallback": fallback,
             "aspects": aspects, "rejected": rejected, "analyzed": len(ok)}
 
 
@@ -857,6 +901,7 @@ def run(question: str, *, plan: dict | None = None, top_docs: int | None = None,
         "results": results,
         "report": summary.get("report") or "",
         "report_error": summary.get("error") or "",
+        "report_fallback": summary.get("fallback") or "",
         "aspects": summary.get("aspects") or aspects_list,
         "rejected": [{"title": r.get("title"), "source": r.get("source"),
                       "reason": r.get("reason") or r.get("summary")} for r in summary.get("rejected") or []],

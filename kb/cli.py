@@ -605,7 +605,8 @@ def cmd_analysis(args) -> None:
     if args.json and args.plan_only:
         print(json.dumps(plan, ensure_ascii=False, indent=2, default=str))
         return
-    print(analysis_mod.format_plan(plan))
+    if not args.json:
+        print(analysis_mod.format_plan(plan))
     if args.plan_only:
         return
     if not plan.get("docs"):

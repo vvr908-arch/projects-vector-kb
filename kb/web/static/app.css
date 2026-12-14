@@ -801,3 +801,19 @@
                border-radius:6px;background:var(--panel);font-size:11px}
   .an-rej-row{padding:2px 0;color:var(--muted)}
   .an-rej-row .mk{color:var(--muted2);margin-right:4px}
+  /* находки по документам в отчёте анализа */
+  .an-finds{margin:8px 0;border:1px solid var(--line2);border-radius:6px;background:var(--panel)}
+  .an-finds-head{padding:6px 10px;border-bottom:1px solid var(--line);background:var(--panel2);
+                 font-size:9.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted2);
+                 font-weight:700}
+  .an-find{border-bottom:1px solid var(--line);padding:0 10px}
+  .an-find:last-child{border-bottom:none}
+  .an-find > summary{cursor:pointer;padding:5px 0;font-size:11px;list-style:none;
+                     display:flex;gap:6px;align-items:baseline}
+  .an-find > summary::before{content:'▸';color:var(--muted2);font-size:10px}
+  .an-find[open] > summary::before{content:'▾'}
+  .an-find-row{display:grid;grid-template-columns:132px minmax(0,1fr);gap:8px;padding:3px 0;
+               font-size:11px;border-top:1px dashed var(--line)}
+  .an-find-row .asp{color:var(--muted2);font-size:10px;overflow:hidden;text-overflow:ellipsis}
+  .an-find-row .txt .q{display:block;color:var(--muted);font-style:italic;margin-top:2px}
+  .an-find-sum{padding:4px 0 6px}
