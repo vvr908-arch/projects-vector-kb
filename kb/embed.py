@@ -272,8 +272,8 @@ def embed_texts_cached(texts: list[str], batch: int | None = None) -> np.ndarray
     from . import store
     if not texts:
         return np.zeros((0, 1024), dtype=np.float32)
-    con = store.connect()
-    store.init_schema(con)
+    con = store.connect()          # connect() сам доводит схему (init_schema — раз за процесс),
+                                    # повторный executescript здесь стоил ~1,5 с на каждый запрос
     keys = [_key(t) for t in texts]
     cached = store.get_embeddings(con, list(set(keys)))
 

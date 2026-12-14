@@ -127,12 +127,17 @@ def _docs_clause(docs) -> tuple[str, list]:
     return "(" + " OR ".join(parts) + ")", ps
 
 
-def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
-                origin=None, author=None, doc_id=None, codes=None,
-                lemma_like=None, folder=None, project=None,
-                date_from=None, date_to=None, has_attachments=None,
-                space=None, section=None, under=None,
-                author_role=None, docs=None) -> list[int] | None:
+def _filter_where(con, source=None, chtz=None, bp=None, ft=None, fr=None,
+                  origin=None, author=None, doc_id=None, codes=None,
+                  lemma_like=None, folder=None, project=None,
+                  date_from=None, date_to=None, has_attachments=None,
+                  space=None, section=None, under=None,
+                  author_role=None, docs=None):
+    """WHERE-часть фильтров поиска → (условия, параметры).
+
+    Общая для `_filter_ids` (поиск) и для отбора источников в скрининге «Анализа»:
+    там нужен не список id фрагментов, а какие источники вообще подходят под фильтры.
+    """
     where, params = [], []
     # Исключённые (устаревшие, с ошибками) источники, файлы и фрагменты не отдаём НИКОГДА
     # и ни при каких фильтрах: это не пользовательский отбор, а состояние базы.
@@ -310,6 +315,22 @@ def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
         else:
             where.append(f"{expr} <= ?")
             params.append(date_to)
+    return where, params
+
+
+def _filter_ids(con, source=None, chtz=None, bp=None, ft=None, fr=None,
+                origin=None, author=None, doc_id=None, codes=None,
+                lemma_like=None, folder=None, project=None,
+                date_from=None, date_to=None, has_attachments=None,
+                space=None, section=None, under=None,
+                author_role=None, docs=None) -> list[int] | None:
+    """id фрагментов, прошедших фильтры; `None` — фильтров нет, ограничений нет."""
+    where, params = _filter_where(
+        con, source=source, chtz=chtz, bp=bp, ft=ft, fr=fr, origin=origin,
+        author=author, doc_id=doc_id, codes=codes, lemma_like=lemma_like,
+        folder=folder, project=project, date_from=date_from, date_to=date_to,
+        has_attachments=has_attachments, space=space, section=section, under=under,
+        author_role=author_role, docs=docs)
     if not where:
         return None
     sql = "SELECT id FROM chunks WHERE " + " AND ".join(where)

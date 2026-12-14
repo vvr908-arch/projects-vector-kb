@@ -6,6 +6,7 @@ import functools
 import hashlib
 import pathlib
 import re
+import threading
 import unicodedata
 
 CODE_RE = re.compile(r"\b[А-ЯЁ]{2,4}\d{2,3}\b")
@@ -113,7 +114,8 @@ def _lemmatize_raw(text: str) -> str:
 # --------------------------------------------------------------- кэш лемм на диске
 _MEM: dict[str, str] = {}
 _MEM_CAP = 20000
-_CACHE_CON = None
+_CACHE_CON = None            # устарело: соединение теперь своё на поток (см. _cache_con)
+_CACHE_LOCAL = threading.local()
 _CACHE_PATH = pathlib.Path(__file__).resolve().parent / "data" / "lemma_cache.sqlite"
 _PENDING: dict[str, str] = {}
 
@@ -123,10 +125,14 @@ def _text_key(text: str) -> str:
 
 
 def _cache_con():
-    """Соединение с кэшем лемм: отдельный файл, чтобы не мешать сборке и вебу."""
-    global _CACHE_CON
-    if _CACHE_CON is not None:
-        return _CACHE_CON
+    """Соединение с кэшем лемм: отдельный файл, чтобы не мешать сборке и вебу.
+
+    Соединение своё НА ПОТОК (threading.local): скрининг «Анализа» ищет по источникам
+    параллельно, а sqlite3-соединение нельзя использовать из чужого потока.
+    """
+    con = getattr(_CACHE_LOCAL, "con", None)
+    if con is not None:
+        return con or None
     try:
         import sqlite3
         _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -135,10 +141,10 @@ def _cache_con():
         con.execute("PRAGMA synchronous=NORMAL")
         con.execute("CREATE TABLE IF NOT EXISTS lemma(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         con.commit()
-        _CACHE_CON = con
+        _CACHE_LOCAL.con = con
     except Exception:                      # noqa: BLE001 — кэш не критичен для работы
-        _CACHE_CON = False
-    return _CACHE_CON or None
+        _CACHE_LOCAL.con = False
+    return getattr(_CACHE_LOCAL, "con", None) or None
 
 
 def _disk_get(key: str) -> str | None:

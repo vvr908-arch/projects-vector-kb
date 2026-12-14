@@ -341,7 +341,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._research_stream(qs)
                 return
             elif path == "/api/analysis/screen":
-                self._analysis_screen(qs)
+                if self._flag(qs.get("json")):
+                    self._analysis_screen_json(qs)
+                else:
+                    self._analysis_screen(qs)
+                return
             elif path == "/api/analysis/stream":
                 self._analysis_stream(qs)
                 return
@@ -847,8 +851,24 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- режим «Анализ»: отдельный скрининг и отдельный анализ отбора
 
-    def _analysis_screen(self, qs) -> None:
-        """Шаг 1 кнопкой «Заполнить фильтр по запросу»: документы + смета, без платных вызовов."""
+    @staticmethod
+    def _screen_payload(question: str, plan: dict) -> dict:
+        """Ответ скрининга для панели: документы отбора + смета следующего шага."""
+        docs = [{"key": f"{doc.get('source')}\x1f{doc.get('doc_id')}",
+                 "source": doc.get("source"), "doc_id": doc.get("doc_id"),
+                 "title": doc.get("title"), "sections": doc.get("sections") or [],
+                 "hits": doc.get("hits"), "best_cos": doc.get("best_cos"),
+                 "chars": doc.get("chars")}
+                for doc in plan.get("docs") or []]
+        return {"question": question, "docs": docs, "estimate": plan.get("estimate") or {},
+                "by_source": plan.get("by_source") or {},
+                "candidates": plan.get("candidates"), "searches": plan.get("searches"),
+                "dropped": plan.get("dropped_below_threshold"),
+                "elapsed": plan.get("elapsed"), "failed": plan.get("failed") or [],
+                "threshold": plan.get("threshold")}
+
+    def _analysis_screen_json(self, qs) -> None:
+        """Тот же скрининг без потока (`?json=1`): один JSON-ответ — для скриптов."""
         question = (qs.get("q") or [""])[0].strip()
         if not question:
             self._err("пустой запрос", 400)
@@ -866,18 +886,79 @@ class Handler(BaseHTTPRequestHandler):
             print(traceback.format_exc(), file=sys.stderr, flush=True)
             self._err(f"скрининг не удался: {type(exc).__name__}: {exc}", 500)
             return
-        docs = [{"key": f"{doc.get('source')}\x1f{doc.get('doc_id')}",
-                 "source": doc.get("source"), "doc_id": doc.get("doc_id"),
-                 "title": doc.get("title"), "sections": doc.get("sections") or [],
-                 "hits": doc.get("hits"), "best_cos": doc.get("best_cos"),
-                 "chars": doc.get("chars")}
-                for doc in plan.get("docs") or []]
-        self._ok({"question": question, "docs": docs, "estimate": plan.get("estimate") or {},
-                  "by_source": plan.get("by_source") or {},
-                  "candidates": plan.get("candidates"), "searches": plan.get("searches"),
-                  "dropped": plan.get("dropped_below_threshold"),
-                  "elapsed": plan.get("elapsed"), "failed": plan.get("failed") or [],
-                  "threshold": plan.get("threshold")})
+        self._ok(self._screen_payload(question, plan))
+
+    def _analysis_screen(self, qs) -> None:
+        """Шаг 1 кнопкой «Заполнить фильтр по запросу»: поток SSE, в конце — отбор и смета.
+
+        Кадры: stage → progress (какой источник ищется, сколько найдено) → answer
+        (документы + смета) → done. Скрининг идёт в отдельном потоке и кладёт события
+        в очередь: писать в сокет из двух потоков нельзя — кадры перемешаются.
+        """
+        question = (qs.get("q") or [""])[0].strip()
+        if not question:
+            self._err("пустой запрос", 400)
+            return
+        if not analysis_mod.enabled():
+            self._err("режим «анализ» выключен в профиле (analysis.enabled)", 400)
+            return
+        args = self._search_args(qs)
+        top = (qs.get("top") or [None])[0]
+
+        _sse_start(self)
+        t0 = time.perf_counter()
+        try:
+            events: queue.Queue = queue.Queue()
+            box: dict = {}
+
+            def _emit(name: str, payload: dict) -> None:
+                events.put((name, payload))
+
+            def _work() -> None:
+                try:
+                    box["plan"] = analysis_mod.screen(
+                        question, top_docs=int(top) if top else None, emit=_emit,
+                        **{key: args.get(key) for key in self._FIND_KEYS})
+                except BaseException as exc:       # noqa: BLE001 — текст уйдёт в браузер
+                    box["error"] = exc
+                    box["trace"] = traceback.format_exc()
+                finally:
+                    events.put(("__end__", {}))
+
+            worker = threading.Thread(target=_work, name="kb-screen", daemon=True)
+            worker.start()
+            waited = 0
+            while True:
+                try:
+                    name, payload = events.get(timeout=2.0)
+                except queue.Empty:
+                    waited += 2
+                    if not _sse_comment(self, f"скрининг, {waited} с"):
+                        return                    # клиент ушёл — работу не ждём
+                    continue
+                waited = 0
+                if name == "__end__":
+                    break
+                if name == "plan":
+                    _sse_send(self, "answer", self._screen_payload(question, payload))
+                    continue
+                if not _sse_send(self, name, payload):
+                    return
+            if "error" in box:
+                exc = box["error"]
+                print(box.get("trace") or "", file=sys.stderr, flush=True)
+                _sse_send(self, "error", {"message": f"скрининг не удался: "
+                                                      f"{type(exc).__name__}: {exc}"})
+            elif "plan" not in box:
+                _sse_send(self, "error", {"message": "скрининг завершился без плана"})
+            else:
+                _sse_send(self, "done", {"ms": round((time.perf_counter() - t0) * 1000)})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:                   # noqa: BLE001
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+            _sse_send(self, "error", {"message": f"{type(exc).__name__}: {exc}"})
+        _sse_end(self)
 
     def _analysis_stream(self, qs) -> None:
         """Шаг 2 кнопкой «Анализ подобранных документов»: SSE по документам из отбора.

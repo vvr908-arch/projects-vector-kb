@@ -135,14 +135,25 @@ def _filters(**kw) -> dict:
 
 # ------------------------------------------------------------------ скрининг
 
-def _source_list(con, cfg: dict, explicit=None) -> list[str]:
-    """Источники, по которым идёт отдельный поиск: явные, иначе все, что есть в базе."""
+def _source_list(con, cfg: dict, explicit=None, filters: dict | None = None) -> list[str]:
+    """Источники, по которым идёт отдельный поиск: явные, иначе все, что есть в базе.
+
+    Отбор идёт В ПРЕДЕЛАХ текущих фильтров (проект, даты, автор, отбор документов):
+    раньше брались самые крупные источники всего корпуса, и при фильтре проекта в
+    скрининг не попадали мелкие источники этого проекта — обычный поиск документы
+    находил, а кнопка «Заполнить фильтр по запросу» нет. `max_sources = 0` — без
+    потолка (все подходящие источники); положительное число — только N самых крупных.
+    """
     if explicit:
         return [str(s) for s in explicit if str(s).strip()]
-    limit = int(cfg.get("max_sources") or 8)
-    rows = con.execute(
-        "SELECT source, COUNT(*) AS n FROM chunks GROUP BY source ORDER BY n DESC").fetchall()
-    return [r["source"] for r in rows][:limit]
+    where, params = search._filter_where(con, **(filters or {}))
+    sql = "SELECT source, COUNT(*) AS n FROM chunks"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " GROUP BY source ORDER BY n DESC"
+    names = [r["source"] for r in con.execute(sql, params).fetchall()]
+    limit = int(cfg.get("max_sources") or 0)
+    return names[:limit] if limit > 0 else names
 
 
 def _variants(question: str, cfg: dict) -> list[dict]:
@@ -207,7 +218,7 @@ def screen(question: str, *, sources=None, top_docs: int | None = None,
 
     con = store.connect()
     try:
-        srcs = _source_list(con, cfg, sources)
+        srcs = _source_list(con, cfg, sources, filters)
     finally:
         con.close()
 
@@ -220,41 +231,73 @@ def screen(question: str, *, sources=None, top_docs: int | None = None,
     failed: list[str] = []
     total_steps = max(1, len(srcs) * len(variants))
     step = 0
-    for src in srcs:
+    # Источники независимы (у каждого свой поиск, своё соединение с БД), поэтому идут
+    # параллельно: 15 источников × 2 формулировки последовательно — это 2,5 минуты
+    # ожидания на кнопке. `search_parallel` — сколько источников одновременно.
+    workers = max(1, min(int(cfg.get("search_parallel") or 1), max(1, len(srcs))))
+
+    def _one_source(src: str) -> dict:
+        """Все формулировки одного источника: поиск, ошибки — в результат, не наружу."""
+        out = {"src": src, "items": [], "searches": 0, "error": None}
         for variant in variants:
-            step += 1
-            send("progress", {"i": step, "n": total_steps, "source": src,
-                              "query": variant["query"], "lang": variant["lang"]})
+            send("progress", {"phase": "search", "source": src, "n": len(srcs),
+                              "query": variant["query"], "lang": variant["lang"],
+                              "docs": len(docs)})
             try:
                 hits = search.hybrid(variant["query"], k=kq, source=src,
                                      threshold=thr, respect_codes=True, **filters)
-                searches += 1
+                out["searches"] += 1
             except Exception as exc:              # noqa: BLE001 — один источник не рушит скрининг
-                failed.append(f"{src}: {type(exc).__name__}: {exc}")
+                out["error"] = f"{src}: {type(exc).__name__}: {exc}"
                 hits = []
-            for hit in hits:
-                key = (str(hit.get("source") or ""), str(hit.get("doc_id") or ""))
-                item = docs.get(key)
-                if item is None:
-                    item = {
-                        "source": key[0], "doc_id": key[1],
-                        "title": hit.get("doc_title") or key[1],
-                        "origin": hit.get("origin") or "",
-                        "sections": [], "chunks": [], "queries": [],
-                        "best_cos": 0.0, "hits": 0, "chars": 0,
-                    }
-                    docs[key] = item
-                cos = float(hit.get("cos") or 0.0)
-                item["best_cos"] = max(item["best_cos"], round(cos, 4))
-                item["hits"] += 1
-                item["chars"] += int(hit.get("chars") or 0)
-                section = _section_of(hit)
-                if section not in item["sections"]:
-                    item["sections"].append(section)
-                if hit.get("id") not in item["chunks"]:
-                    item["chunks"].append(hit.get("id"))
-                if variant["query"] not in item["queries"]:
-                    item["queries"].append(variant["query"])
+            out["items"].append((variant, hits))
+        return out
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kb-screen")
+    try:
+        futures = [pool.submit(_one_source, src) for src in srcs]
+        finished = 0
+        for fut in as_completed(futures):
+            try:
+                res = fut.result()
+            except Exception as exc:              # noqa: BLE001 — поток умер, остальные живы
+                failed.append(f"скрининг: {type(exc).__name__}: {exc}")
+                continue
+            finished += 1
+            searches += res["searches"]
+            if res["error"]:
+                failed.append(res["error"])
+            for variant, hits in res["items"]:
+                step += 1
+                for hit in hits:
+                    key = (str(hit.get("source") or ""), str(hit.get("doc_id") or ""))
+                    item = docs.get(key)
+                    if item is None:
+                        item = {
+                            "source": key[0], "doc_id": key[1],
+                            "title": hit.get("doc_title") or key[1],
+                            "origin": hit.get("origin") or "",
+                            "sections": [], "chunks": [], "queries": [],
+                            "best_cos": 0.0, "hits": 0, "chars": 0,
+                        }
+                        docs[key] = item
+                    cos = float(hit.get("cos") or 0.0)
+                    item["best_cos"] = max(item["best_cos"], round(cos, 4))
+                    item["hits"] += 1
+                    item["chars"] += int(hit.get("chars") or 0)
+                    section = _section_of(hit)
+                    if section not in item["sections"]:
+                        item["sections"].append(section)
+                    if hit.get("id") not in item["chunks"]:
+                        item["chunks"].append(hit.get("id"))
+                    if variant["query"] not in item["queries"]:
+                        item["queries"].append(variant["query"])
+                send("progress", {"phase": "done", "i": finished, "n": len(srcs),
+                                  "step": step, "steps": total_steps,
+                                  "source": res["src"], "query": variant["query"],
+                                  "lang": variant["lang"], "docs": len(docs)})
+    finally:
+        pool.shutdown(wait=True)
 
     # Отбрасываем заведомо нерелевантное: документ, у которого лучший фрагмент ниже
     # порога, ничего не даст и в анализе — модель потратит токены на пересказ «не про это».

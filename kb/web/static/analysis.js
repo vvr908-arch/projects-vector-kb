@@ -17,6 +17,7 @@ import {
 import { currentParams, pushBot, setWho, stageLine } from './chat.js';
 
 let es = null;
+let screenEs = null;
 
 const query = () => ($('#q') ? $('#q').value : '').trim();
 
@@ -86,7 +87,7 @@ function planBlock(data) {
   return box;
 }
 
-async function screen() {
+function screen() {
   const q = query();
   if (!q) { toast('сначала введите запрос в поле поиска'); return; }
   const btn = $('#anScreen');
@@ -96,9 +97,40 @@ async function screen() {
   const msg = pushBot();
   setWho(msg, 'анализ · подбор документов');
   const pending = stageLine(msg, 'многоязычный поиск по источникам…');
-  try {
-    const params = { ...currentParams(q, state.k), keep: keepManual() ? 1 : 0 };
-    const data = await api('/api/analysis/screen?' + qs(params));
+  const params = { ...currentParams(q, state.k), keep: keepManual() ? 1 : 0 };
+
+  // Поток, а не один ответ: скрининг по десяткам источников идёт десятки секунд,
+  // и в строке статуса видно, какой источник ищется сейчас и сколько уже найдено.
+  if (screenEs) { screenEs.close(); screenEs = null; }
+  const stream = new EventSource('/api/analysis/screen?' + qs(params));
+  screenEs = stream;
+  let got = false;
+
+  const finish = () => {
+    stream.close();
+    if (screenEs === stream) screenEs = null;
+    btn.disabled = false;
+    btn.innerHTML = label;
+  };
+
+  stream.addEventListener('stage', (ev) => {
+    const d = JSON.parse(ev.data);
+    stageText(pending, `скрининг: ${d.detail || 'поиск по источникам'}…`);
+  });
+
+  stream.addEventListener('progress', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.phase === 'search') {
+      stageText(pending, `ищу источник ${d.source} (${d.lang || 'вопрос'}: «${d.query}») · найдено документов: ${d.docs ?? 0}`);
+    } else {
+      stageText(pending, `проверено источников ${d.i}/${d.n}: ${d.source} · ` +
+        `фрагментов ${d.step}/${d.steps} · найдено документов: ${d.docs ?? 0}`);
+    }
+  });
+
+  stream.addEventListener('answer', (ev) => {
+    const data = JSON.parse(ev.data);
+    got = true;
     if (pending.parentElement) pending.remove();
     const total = fillDocs(data.docs, keepManual());
     const fromSearch = (data.docs || []).length;
@@ -109,13 +141,28 @@ async function screen() {
       msg.appendChild(el('div', 'mini an-warn', note));
     }
     $('#thread').scrollTop = $('#thread').scrollHeight;
-  } catch (e) {
+  });
+
+  stream.addEventListener('error', (ev) => {
+    if (!ev.data) return;             // сетевой обрыв приходит без data — его ловит onerror
+    let message = 'скрининг прервался';
+    try { message = JSON.parse(ev.data).message || message; } catch (e) { /* не наш кадр */ }
     if (pending.parentElement) pending.remove();
-    msg.appendChild(errorBlock(String((e && e.message) || e)));
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = label;
-  }
+    msg.appendChild(errorBlock(message));
+    finish();
+  });
+
+  stream.addEventListener('done', () => finish());
+
+  stream.onerror = () => {
+    // штатное закрытие после done обрабатывает обработчик done; здесь — именно обрыв
+    if (screenEs !== stream) return;
+    finish();
+    if (!got) {
+      if (pending.parentElement) pending.remove();
+      msg.appendChild(errorBlock('поток скрининга прервался: сервер не ответил'));
+    }
+  };
 }
 
 // ------------------------------------------------------- шаг 2: анализ отбора

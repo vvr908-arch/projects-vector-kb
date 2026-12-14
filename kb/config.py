@@ -595,7 +595,8 @@ def analysis_settings() -> dict:
     return {
         "enabled": _as_bool(out.get("enabled"), True),
         "top_docs": max(1, num("top_docs", 30)),
-        "max_sources": max(1, num("max_sources", 8)),
+        "max_sources": max(0, num("max_sources", 0)),
+        "search_parallel": min(16, max(1, num("search_parallel", 6))),
         "per_source_k": max(1, num("per_source_k", 8)),
         "threshold": min(0.95, max(0.0, float(num("threshold", 0.42)))),
         "multilingual": _as_bool(out.get("multilingual"), True),
@@ -629,6 +630,7 @@ def save_analysis_settings(payload: dict) -> dict:
             merged[key] = _as_bool(payload[key])
             _pc.set_value(f"analysis.{key}", merged[key])
     for key, cast in (("top_docs", int), ("max_sources", int), ("per_source_k", int),
+                      ("search_parallel", int),
                       ("max_langs", int), ("sections_for_full_doc", int),
                       ("doc_max_chars", int), ("parallelism", int), ("max_tokens", int),
                       ("synth_max_tokens", int)):
@@ -639,8 +641,10 @@ def save_analysis_settings(payload: dict) -> dict:
             value = cast(raw)
         except (TypeError, ValueError):
             raise ValueError(f"analysis.{key}: ожидается целое число, получено {raw!r}")
-        if value < 1:
-            raise ValueError(f"analysis.{key}: значение должно быть положительным")
+        low = 0 if key == "max_sources" else 1      # 0 источников = без потолка
+        if value < low:
+            raise ValueError(f"analysis.{key}: значение должно быть "
+                             + ("неотрицательным" if low == 0 else "положительным"))
         _pc.set_value(f"analysis.{key}", value)
         merged[key] = value
     for key in ("threshold", "seconds_per_doc"):
