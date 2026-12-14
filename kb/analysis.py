@@ -1128,7 +1128,8 @@ def run(question: str, *, plan: dict | None = None, top_docs: int | None = None,
         out["run_id"] = save_run(question, plan, out)
     except Exception as exc:                      # noqa: BLE001 — сохранение не должно ломать выдачу
         out["run_save_error"] = f"{type(exc).__name__}: {exc}"
-    send("answer", out)
+    # Кадр `answer` НЕ отправляем: его шлёт интерфейс (сервер — один раз, с total_ms).
+    # Два источника одного события давали в панели отчёт и список нерелевантных дважды.
     return out
 
 

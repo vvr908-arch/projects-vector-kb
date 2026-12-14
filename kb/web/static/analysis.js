@@ -259,6 +259,11 @@ function run() {
   stream.addEventListener('answer', (ev) => {
     const d = JSON.parse(ev.data);
     if (pending.parentElement) pending.remove();
+    // повторный ответ (реконнект EventSource, повторная отправка кадра) не должен
+    // задваивать блоки: сначала убираем всё, что нарисовано прошлым ответом
+    for (const sel of ['.view-answer', '.an-finds', 'table.an-stats', '.an-rejected', '.an-runbar']) {
+      msg.querySelectorAll(sel).forEach((node) => node.remove());
+    }
     const live = msg.querySelector('.an-live');
     if (live) live.remove();
     if (d.error) {
@@ -297,6 +302,13 @@ function run() {
       `токенов ${nfmt(totals.tokens_in || 0)}/${nfmt(totals.tokens_out || 0)}`);
     $('#thread').scrollTop = $('#thread').scrollHeight;
   });
+
+  stream.onerror = () => {
+    // штатное закрытие после done обрабатывает обработчик done; здесь — именно обрыв.
+    // Закрываем поток: иначе EventSource сам переподключится и прогон пойдёт заново,
+    // уже за деньги, а результат задвоится.
+    if (es === stream) { stream.close(); es = null; }
+  };
 
   stream.addEventListener('error', (ev) => {
     // сетевой обрыв приходит без data — его обрабатывает onerror ниже
