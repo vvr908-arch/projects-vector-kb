@@ -744,10 +744,11 @@ function renderAnalysis() {
     'плейсхолдеры язык/цитаты/развёрнутость дописываются к промпту автоматически.</div></details>' +
 
     '<details class="wiz-det"><summary>Промпт сводного отчёта ' +
-    '<span class="mini">{question} {aspects} {language} {results} {rejected}</span></summary>' +
+    '<span class="mini">{question} {aspects} {language} {results}</span></summary>' +
     `<textarea id="anPromptSynth" rows="14">${escapeHtml(prompts.synth || '')}</textarea>` +
-    '<div class="mini">Сюда приходят готовые находки по документам, а не полные тексты ' +
-    '({results} — находки, {rejected} — документы, признанные нерелевантными).</div></details>';
+    '<div class="mini">Сюда приходят только результативные находки ({results}); документы, ' +
+    'признанные нерелевантными, в модель не уходят — раздел о них дописывает программа ' +
+    'в конце отчёта.</div></details>';
 
   nav('<button class="btn primary" id="anSave">Сохранить</button>' +
       '<button class="btn" id="anReset" title="Перечитать из project.yaml">Отменить правки</button>');

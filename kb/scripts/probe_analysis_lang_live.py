@@ -47,7 +47,7 @@ def main() -> int:
         [{"title": doc["title"], "source": doc["source"], "relevant": True,
           "summary": "Документ описывает интеграцию через ESB, обмен раз в 15 минут по ИНН/КПП.",
           "findings": findings, "reason": ""}],
-        [], cfg, config.synth_language())[0]["content"]
+        cfg, config.synth_language())[0]["content"]
     res2 = analysis._chat([{"role": "user", "content": synth_prompt}],
                           model=cfg.get("synth_model") or config.ANSWER_MODEL,
                           max_tokens=1500)

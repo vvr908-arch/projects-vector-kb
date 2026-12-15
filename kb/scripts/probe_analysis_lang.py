@@ -51,7 +51,7 @@ def main() -> int:
         doc_prompt = analysis._doc_prompt("Сколько лицензий нужно?", ["лицензии"],
                                           _doc(), "ДОКУМЕНТ", "весь документ", cfg)[0]["content"]
         synth_prompt = analysis._synth_prompt("Сколько лицензий нужно?", ["лицензии"],
-                                              [], [], cfg, config.synth_language())[0]["content"]
+                                              [], cfg, config.synth_language())[0]["content"]
         show(f"цитаты={'переводить' if flag == '1' else 'оригинал'} · разбор документа",
              doc_prompt)
         show(f"цитаты={'переводить' if flag == '1' else 'оригинал'} · сводка", synth_prompt)

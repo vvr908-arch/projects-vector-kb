@@ -6,7 +6,8 @@
 //      платного вызова модели на этом шаге нет.
 //   2. «Анализ подобранных документов» — в модель уходит ровно то, что осталось в
 //      отборе: каждый документ целиком, отдельным вызовом, параллельно. В конце —
-//      сводный отчёт по аспектам и список рассмотренных, но нерелевантных документов.
+//      сводный отчёт по аспектам; раздел «Рассмотрены и признаны нерелевантными»
+//      дописывает сервер, в промпт сводки отклонённые документы не попадают.
 //
 // Опция «сохранять добавленные вручную»: при заполнении фильтра документы, которые
 // пользователь выбрал сам, остаются, даже если поиск их не нашёл. Снятая галочка —
@@ -308,7 +309,7 @@ function run() {
     if (pending.parentElement) pending.remove();
     // повторный ответ (реконнект EventSource, повторная отправка кадра) не должен
     // задваивать блоки: сначала убираем всё, что нарисовано прошлым ответом
-    for (const sel of ['.view-answer', '.an-finds', 'table.an-stats', '.an-rejected', '.an-runbar']) {
+    for (const sel of ['.view-answer', '.an-finds', 'table.an-stats', '.an-runbar']) {
       msg.querySelectorAll(sel).forEach((node) => node.remove());
     }
     const live = msg.querySelector('.an-live');
@@ -331,14 +332,9 @@ function run() {
       msg.appendChild(findingsBlock(d.results));
       msg.appendChild(statsTable(d.results));
       msg.appendChild(runBar(d, msg));
-      if ((d.rejected || []).length) {
-        const rej = el('div', 'an-rejected');
-        rej.innerHTML = '<b>Рассмотрены и признаны нерелевантными</b>' +
-          d.rejected.map((r) => `<div class="an-rej-row"><span class="mk">✗</span>` +
-            `${escapeHtml(String(r.title || ''))} <span class="mini">${escapeHtml(r.source || '')} · ` +
-            `${escapeHtml(String(r.reason || 'ответа нет'))}</span></div>`).join('');
-        msg.appendChild(rej);
-      }
+      // Отдельного блока «нерелевантные» здесь больше нет: раздел о них входит в сам
+      // отчёт (его дописывает сервер, в модель эти документы не уходят) — иначе список
+      // показывался бы дважды, а в скопированном отчёте его не было бы вовсе.
     }
     const totals = d.totals || {};
     const results = d.results || [];

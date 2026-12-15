@@ -77,7 +77,7 @@ def main() -> int:
         "Как устроена интеграция с 1С:ERP?", ["интеграция"],
         [{"title": "Интеграция (RU)", "source": "probe", "relevant": True,
           "summary": "Документ описывает интеграцию через ESB и обмен раз в 15 минут.",
-          "findings": findings, "reason": ""}], [], cfg, config.synth_language())[0]["content"]
+          "findings": findings, "reason": ""}], cfg, config.synth_language())[0]["content"]
     res = analysis._chat([{"role": "user", "content": prompt}],
                          model=cfg.get("synth_model") or config.ANSWER_MODEL,
                          max_tokens=1500)

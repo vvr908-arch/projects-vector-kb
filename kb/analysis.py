@@ -810,7 +810,14 @@ def _log(user: dict, question: str, result: dict) -> None:
 # ------------------------------------------------------------ фаза 3: сводка
 
 def _synth_prompt(question: str, aspects: list[str], results: list[dict],
-                  rejected: list[dict], cfg: dict, lang: str) -> list[dict]:
+                  cfg: dict, lang: str) -> list[dict]:
+    """Промпт сводки. Отклонённые документы в модель НЕ идут.
+
+    Их разбор уже оплачен и лежит в результатах: модели нечего с ними делать, кроме
+    как переписать причину отказа, а это лишние токены и риск, что она начнёт
+    пересказывать нерелевантное. Список доклеивает код (`_rejected_block`) уже после
+    ответа модели — текст отчёта от этого не меняется, а раздел появляется всегда.
+    """
     prompts = cfg.get("prompt") or {}
     template = str(prompts.get("synth") or "").strip() or (
         "Ты — аналитик проекта внедрения. Ниже результаты анализа ОТДЕЛЬНЫХ документов "
@@ -821,18 +828,20 @@ def _synth_prompt(question: str, aspects: list[str], results: list[dict],
         "найти и в каких документах (имя документа в квадратных скобках).\n"
         "2. Опирайся ТОЛЬКО на результаты анализа ниже; ничего не додумывай.\n"
         "3. Если по аспекту ничего нет — скажи это прямо в его разделе.\n"
-        "4. В конце — раздел «Рассмотрены и признаны нерелевантными»: перечисли такие "
-        "документы с причиной из анализа (это тоже результат работы).\n"
+        "4. Не упоминай документы, которых нет в результатах, и не пиши про них "
+        "«нерелевантен»: список рассмотренных и отклонённых документов добавит программа.\n"
         "5. Не пересказывай документы по одному: отчёт нужен по аспектам.\n\n"
-        "РЕЗУЛЬТАТЫ:\n{results}\n\n"
-        "НЕРЕЛЕВАНТНЫЕ:\n{rejected}\n")
+        "РЕЗУЛЬТАТЫ:\n{results}\n")
     lang_name = _lang_label(lang)
     filled = (template
               .replace("{question}", question)
               .replace("{aspects}", "; ".join(aspects) or "—")
               .replace("{language}", lang_name)
               .replace("{results}", _results_text(results))
-              .replace("{rejected}", _rejected_text(rejected)))
+              # шаблон из старой версии профиля мог сохранить {rejected}: не оставляем
+              # в промпте голый плейсхолдер и не подсовываем туда отклонённые документы
+              .replace("{rejected}", "(список отклонённых документов дописывается "
+                                     "программой в конце отчёта)"))
     if "{language}" not in template:
         filled += f"\n\nЯзык ответа — {lang_name}: на нём пиши весь отчёт."
     if "цитат" not in template.lower():
@@ -866,12 +875,23 @@ def _results_text(results: list[dict], limit: int = 30000) -> str:
     return text[:limit]
 
 
-def _rejected_text(rejected: list[dict]) -> str:
-    if not rejected:
-        return "нет"
-    return "\n".join(f"- {r.get('title')} ({r.get('source')}): "
-                     f"{r.get('reason') or r.get('summary') or 'ответа нет'}"
-                     for r in rejected)
+def _rejected_block(rejected: list[dict], errors: list[dict] | None = None) -> str:
+    """Раздел «Рассмотрены и признаны нерелевантными» — собирает код, не модель.
+
+    Документ, который уже разобран и отклонён, модели больше не нужен: она бы только
+    переписала причину своими словами, потратив токены. Раздел доклеивается к готовому
+    отчёту (и в отчёт без модели), поэтому в выдаче он есть всегда и в одном формате.
+    """
+    if not rejected and not errors:
+        return ""
+    lines = ["## Рассмотрены и признаны нерелевантными"]
+    for res in rejected:
+        lines.append(f"- [{res.get('title')}] ({res.get('source')}): "
+                     f"{res.get('reason') or res.get('summary') or 'ответа нет'}")
+    for res in errors or []:
+        lines.append(f"- [{res.get('title')}] ({res.get('source')}): "
+                     f"анализ не удался — {res.get('error')}")
+    return "\n".join(lines)
 
 
 def _digest(question: str, results: list[dict], aspects: list[str]) -> str:
@@ -905,14 +925,9 @@ def _digest(question: str, results: list[dict], aspects: list[str]) -> str:
         lines.append("")
     rejected = [r for r in results if r.get("relevant") is False]
     errors = [r for r in results if r.get("error")]
-    if rejected or errors:
-        lines.append("## Рассмотрены и признаны нерелевантными")
-        for res in rejected:
-            lines.append(f"- [{res.get('title')}] ({res.get('source')}): "
-                         f"{res.get('reason') or res.get('summary') or 'ответа нет'}")
-        for res in errors:
-            lines.append(f"- [{res.get('title')}] ({res.get('source')}): "
-                         f"анализ не удался — {res.get('error')}")
+    tail = _rejected_block(rejected, errors)
+    if tail:
+        lines.append(tail)
     return "\n".join(lines).strip()
 
 
@@ -940,8 +955,8 @@ def synth(question: str, plan: dict, results: list[dict], cfg: dict,
                 "aspects": aspects, "rejected": rejected, "analyzed": 0,
                 "fallback": "нет релевантных документов"}
     lang = config.synth_language()
-    messages = _synth_prompt(question, aspects, ok + [r for r in results if r.get("error")],
-                             rejected, cfg, lang)
+    errors = [r for r in results if r.get("error")]
+    messages = _synth_prompt(question, aspects, ok + errors, cfg, lang)
     res: dict = {}
     report, error = "", ""
     attempts = [model] + ([config.ANSWER_MODEL] if config.ANSWER_MODEL
@@ -966,6 +981,11 @@ def synth(question: str, plan: dict, results: list[dict], cfg: dict,
         # пустой ответ модели — не повод отдавать пустую выдачу
         report = _digest(question, results, aspects)
         fallback = error or "модель вернула пустой ответ"
+    # Раздел про отклонённые документы доклеивает код: в промпт они не идут вовсе,
+    # а в отчёте появляться обязаны. `_digest` уже содержит этот раздел — не задваиваем.
+    tail = _rejected_block(rejected, errors)
+    if tail and "Рассмотрены и признаны нерелевантными" not in report:
+        report = report.rstrip() + "\n\n" + tail
     usage = res.get("usage_total") or res.get("usage") or {}
 
     details = usage.get("prompt_tokens_details") or {}
