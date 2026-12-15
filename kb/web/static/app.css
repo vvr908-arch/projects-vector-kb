@@ -50,6 +50,10 @@
   .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
   .btn.primary:hover{filter:brightness(1.06)}
   .btn.icon{width:26px;padding:0;justify-content:center}
+  /* Иконка-контур в кнопке: глифы ⚙/◐ в системном шрифте рисовались мелкими и
+     «мыльными». SVG задаёт размер явно, stroke — толщину контура. */
+  .btn.icon svg{width:20px;height:20px;display:block;flex:0 0 20px}
+  .btn.icon svg *{vector-effect:non-scaling-stroke}
   .btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
   .btn.ghost:hover{background:var(--panel3);color:var(--text)}
   .btn.tiny{height:21px;padding:0 6px;font-size:10px;border-radius:3px}

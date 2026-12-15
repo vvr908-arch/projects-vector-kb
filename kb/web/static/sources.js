@@ -51,11 +51,11 @@ function renderPanel() {
   const head = el('div', 'libhead');
   head.innerHTML =
     '<button class="btn primary" id="libNew">+ Новый источник</button>' +
-    '<button class="btn ghost" id="libSetup" title="Диагностика первого запуска">настройки базы</button>' +
     '<button class="btn ghost" id="libBuild" title="Полная пересборка всех корпусов из выгрузок">собрать индекс</button>' +
     '<button class="btn ghost" id="libLinks" title="Дописать гиперссылки из текста и первоисточников в метаданные фрагментов">ссылки в метаданных</button>';
   head.querySelector('#libNew').onclick = () => openSourceDialog(null);
-  head.querySelector('#libSetup').onclick = () => document.dispatchEvent(new CustomEvent('kb:setup-open'));
+  // «Настройки базы» переехали в верхнюю панель (шестерёнка рядом с «Обновить»):
+  // здесь они читались как ещё одно действие над корпусом.
   head.querySelector('#libBuild').onclick = () => document.dispatchEvent(new CustomEvent('kb:index-build'));
   head.querySelector('#libLinks').onclick = async () => {
     try {

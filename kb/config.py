@@ -605,6 +605,7 @@ def analysis_settings() -> dict:
         "sections_for_full_doc": max(1, num("sections_for_full_doc", 2)),
         "full_doc_sources": as_list("full_doc_sources"),
         "doc_max_chars": max(2000, num("doc_max_chars", 60000)),
+        "summary_sentences": min(12, max(1, num("summary_sentences", 3))),
         "parallelism": min(8, max(1, num("parallelism", 4))),
         "max_tokens": max(300, num("max_tokens", 1400)),
         "synth_max_tokens": max(500, num("synth_max_tokens", 8000)),
@@ -632,7 +633,8 @@ def save_analysis_settings(payload: dict) -> dict:
     for key, cast in (("top_docs", int), ("max_sources", int), ("per_source_k", int),
                       ("search_parallel", int),
                       ("max_langs", int), ("sections_for_full_doc", int),
-                      ("doc_max_chars", int), ("parallelism", int), ("max_tokens", int),
+                      ("doc_max_chars", int), ("summary_sentences", int),
+                      ("parallelism", int), ("max_tokens", int),
                       ("synth_max_tokens", int)):
         raw = payload.get(key)
         if raw is None or str(raw).strip() == "":
@@ -645,6 +647,8 @@ def save_analysis_settings(payload: dict) -> dict:
         if value < low:
             raise ValueError(f"analysis.{key}: значение должно быть "
                              + ("неотрицательным" if low == 0 else "положительным"))
+        if key == "summary_sentences" and value > 12:
+            raise ValueError("analysis.summary_sentences: максимум 12 предложений")
         _pc.set_value(f"analysis.{key}", value)
         merged[key] = value
     for key in ("threshold", "seconds_per_doc"):

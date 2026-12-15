@@ -217,14 +217,32 @@ def checks() -> list[dict]:
                   "build_backend": light.get("build_backend"), "dim": config.EMBED_DIM})
 
     # 8. источники
+    # `source_registry` — только то, что добавлено руками через «+ Источник» (папка с файлами).
+    # У проекта с профилем он пуст: корпуса приходят из project.yaml (confluence, mail,
+    # telegram, встречи, Excel, файлы) и уже лежат в индексе. Раньше проверка смотрела только
+    # реестр и на полной базе (27 корпусов, 53 тыс. фрагментов) писала «0 источников —
+    # создайте первый источник»; мастер из-за этого выглядел сломанным.
     items = source_registry.items()
     files = sum(len(source_registry.disk_files(i)) for i in items)
     stats = source_registry.db_stats()
     indexed = sum(1 for i in items if (stats.get(i["slug"]) or {}).get("chunks"))
-    _check(out, "sources", "Источники", "ok" if items else "warn",
-           f"{len(items)} в реестре, файлов {files}, с фрагментами {indexed}"
-           + ("" if items else " — создайте первый источник"),
-           value={"items": len(items), "files": files, "indexed": indexed})
+    corpora = 0
+    if config.DB_PATH.exists():
+        try:
+            con = store.connect()
+            try:
+                corpora = int(con.execute(
+                    "SELECT COUNT(DISTINCT source) FROM chunks").fetchone()[0] or 0)
+            finally:
+                con.close()
+        except Exception:                        # noqa: BLE001 — подсказка не критична
+            corpora = 0
+    _check(out, "sources", "Источники", "ok" if (items or corpora) else "warn",
+           f"своих {len(items)} (файлов {files}, с фрагментами {indexed}), "
+           f"корпусов в индексе {corpora}"
+           + ("" if (items or corpora) else " — создайте первый источник"),
+           value={"items": len(items), "files": files, "indexed": indexed,
+                  "corpora": corpora})
 
     # 9. сборка
     if config.DB_PATH.exists():
@@ -244,9 +262,12 @@ def state() -> dict:
     rows = checks()
     fails = [r for r in rows if r["level"] == "fail"]
     db_chunks = 0
+    corpora = 0
     for r in rows:
         if r["id"] == "db" and isinstance(r.get("value"), dict):
             db_chunks = int(r["value"].get("chunks") or 0)
+        if r["id"] == "sources" and isinstance(r.get("value"), dict):
+            corpora = int(r["value"].get("corpora") or 0)
     dismissed = bool(_dismiss_state().get("wizard_dismissed"))
     needs = bool(fails) or db_chunks == 0
     try:
@@ -260,7 +281,8 @@ def state() -> dict:
             "ready": not fails and db_chunks > 0,
             "checks": rows,
             "build_ready": build_ready,
-            "counts": {"chunks": db_chunks, "sources": len(source_registry.items())},
+            "counts": {"chunks": db_chunks, "sources": len(source_registry.items()),
+                       "corpora": corpora},
             "settings": settings()}
 
 

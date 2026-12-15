@@ -223,6 +223,11 @@ def screen(question: str, *, sources=None, top_docs: int | None = None,
         con.close()
 
     variants = _variants(question, cfg)
+    # Интент (определение/поиск), терм и пороговая логика решаются ОДИН раз — по
+    # формулировке пользователя, а не по каждому переводу: иначе английский вариант
+    # («what are the … requirements») включал режим определения, русский — нет, и один
+    # смысл давал разные проходы (замер: расхождение top-10 при идентичном переводе).
+    inherited_plan = query_intent.plan(question)
     send("stage", {"stage": "screen",
                    "detail": f"источников {len(srcs)}, формулировок {len(variants)}"})
 
@@ -244,8 +249,15 @@ def screen(question: str, *, sources=None, top_docs: int | None = None,
                               "query": variant["query"], "lang": variant["lang"],
                               "docs": len(docs)})
             try:
+                # План наследуется: режим и терм — из вопроса пользователя, текст — свой.
+                # У перевода «терм» и есть его собственная формулировка, иначе буст
+                # определения считался бы по русскому термину в английском проходе.
+                plan_v = dict(inherited_plan)
+                if plan_v.get("intent") == "definition" and variant["lang"]:
+                    plan_v["term"] = variant["query"]
                 hits = search.hybrid(variant["query"], k=kq, source=src,
-                                     threshold=thr, respect_codes=True, **filters)
+                                     threshold=thr, respect_codes=True,
+                                     intent_plan=plan_v, **filters)
                 out["searches"] += 1
             except Exception as exc:              # noqa: BLE001 — один источник не рушит скрининг
                 out["error"] = f"{src}: {type(exc).__name__}: {exc}"
@@ -570,13 +582,72 @@ def _json_object(raw: str) -> dict | None:
     return None
 
 
+def _lang_label(code: str) -> str:
+    """Код языка → человекочитаемое название для промпта («ru» → «русский»).
+
+    Модель слушается лучше названия, чем кода; неизвестный код отдаём как есть.
+    """
+    code = str(code or "").strip().lower()
+    if not code:
+        return "русский"
+    try:
+        return str(config.languages().get(code) or code)
+    except Exception:                              # noqa: BLE001 — промпт не должен падать
+        return code
+
+
+def _fmt_quote(template: str, **kw) -> str:
+    """Подстановка в шаблон правила цитат: сломанный шаблон не должен ронять анализ."""
+    try:
+        return template.format(**kw)
+    except (KeyError, IndexError, ValueError):
+        return template
+
+
+def _quote_rule(code: str) -> str:
+    """Правило о цитатах из профиля (`llm.prompt.quote_on` / `quote_off`) — как в ответе.
+
+    Флаг перевода цитат (`llm.translate_citations` / `llm.citations_language`) в анализе
+    обязан соблюдаться: цитаты находок попадают в отчёт и в подокументный разбор, и
+    расхождение «в ответе перевод, в анализе оригинал» пользователь видит сразу.
+    """
+    try:
+        tpl = config.prompt_templates()
+    except Exception:                              # noqa: BLE001 — промпт не должен падать
+        tpl = {}
+    language = _lang_label(code)
+    try:
+        translate = config.translate_citations()
+    except Exception:                              # noqa: BLE001
+        translate = False
+    if not translate:
+        return _fmt_quote(tpl.get("quote_off") or "", target="", language=language, code=code)
+    try:
+        target_code = str(config.citations_language() or "").strip().lower()
+    except Exception:                              # noqa: BLE001
+        target_code = "synth"
+    if target_code in ("", "synth"):
+        target = f"язык синтеза ({language})"
+        target_lang = language
+    elif target_code == "original":
+        # `citations_language: original` — переводить некуда; держим правило «как есть»
+        # (комбинация встречается, когда флаг включён через окружение, а профиль говорит original)
+        return _fmt_quote(tpl.get("quote_off") or "", target="", language=language, code=code)
+    else:
+        target = f"язык {_lang_label(target_code)} ({target_code})"
+        target_lang = _lang_label(target_code)
+    return _fmt_quote(tpl.get("quote_on") or "", target=target, target_lang=target_lang,
+                      language=language, code=code)
+
+
 def _doc_prompt(question: str, aspects: list[str], doc: dict, text: str,
-                mode: str, cfg: dict) -> list[dict]:
+                mode: str, cfg: dict, lang: str = "") -> list[dict]:
     """Промпт анализа одного документа. Плейсхолдеры — из профиля."""
     prompts = cfg.get("prompt") or {}
     template = str(prompts.get("doc") or "").strip() or (
         "Ты анализируешь ОДИН документ корпуса на соответствие вопросу исследователя.\n"
-        "Вопрос: {question}\nАспекты, которые интересуют: {aspects}\n\n"
+        "Вопрос: {question}\nАспекты, которые интересуют: {aspects}\n"
+        "Язык ответа: {language}\n\n"
         "Документ: {title} (источник: {source}, раздел(ы): {sections}, режим: {mode})\n"
         "---\n{document}\n---\n\n"
         "Правила:\n"
@@ -584,12 +655,23 @@ def _doc_prompt(question: str, aspects: list[str], doc: dict, text: str,
         "2. Релевантен документ или нет — решай по вопросу, а не по отдельным словам:\n"
         "   «слово встретилось» ещё не значит «есть ответ».\n"
         "3. Каждое содержательное утверждение подкрепляй короткой дословной цитатой (до 300 знаков).\n"
-        "4. Если ответа нет — так и напиши: это ценный результат, а не ошибка.\n\n"
+        "4. Язык ответа — {language}: на нём пиши summary, finding, aspect и reason, даже если\n"
+        "   документ на другом языке.\n"
+        "5. {QUOTE_RULES}\n"
+        "6. Развёрнутость summary — до {summary_sentences} предложений на документ: что именно\n"
+        "   даёт документ по вопросу, без пересказа всего текста.\n"
+        "7. Если ответа нет — так и напиши: это ценный результат, а не ошибка.\n\n"
         "Верни ТОЛЬКО JSON без пояснений:\n"
-        '{"relevant": true|false, "summary": "1–3 предложения о том, что даёт документ по вопросу", '
+        '{"relevant": true|false, "summary": "до {summary_sentences} предложений о том, что даёт документ по вопросу", '
         '"findings": [{"aspect": "аспект", "finding": "что нашлось", "quote": "цитата"}], '
         '"reason": "почему нерелевантен (только если relevant=false)"}')
+    lang_name = _lang_label(lang or config.synth_language())
+    quote_rule = _quote_rule(lang or config.synth_language())
+    sentences = max(1, int(cfg.get("summary_sentences") or 3))
     filled = (template
+              .replace("{language}", lang_name)
+              .replace("{QUOTE_RULES}", quote_rule)
+              .replace("{summary_sentences}", str(sentences))
               .replace("{question}", question)
               .replace("{aspects}", "; ".join(aspects) or "—")
               .replace("{title}", str(doc.get("title") or doc.get("doc_id") or ""))
@@ -597,6 +679,14 @@ def _doc_prompt(question: str, aspects: list[str], doc: dict, text: str,
               .replace("{sections}", ", ".join(doc.get("sections") or []) or "—")
               .replace("{mode}", mode)
               .replace("{document}", text))
+    if "{language}" not in template:
+        # Пользовательский шаблон без плейсхолдера языка: правило дописываем сами,
+        # иначе разбор англоязычного документа вернётся по-английски и сводка смешает языки.
+        filled += f"\n\nЯзык ответа — {lang_name}: на нём пиши summary, finding, aspect и reason."
+    if "{QUOTE_RULES}" not in template:
+        filled += f"\n{quote_rule}"
+    if "{summary_sentences}" not in template:
+        filled += f"\nРазвёрнутость summary — до {sentences} предложений на документ."
     return [{"role": "user", "content": filled}]
 
 
@@ -610,6 +700,9 @@ def analyze_doc(question: str, doc: dict, aspects: list[str], cfg: dict,
     started = time.monotonic()
     model = str(cfg.get("model") or "") or config.ANSWER_MODEL
     max_out = int(cfg.get("max_tokens") or 1400)
+    # Язык ответа — тот же, что у сводки (`llm.answer_language`): подокументный разбор
+    # и отчёт должны быть на одном языке, иначе сводка переводит находки на ходу.
+    lang = config.synth_language()
     con = store.connect()
     try:
         text, mode = _doc_text(con, doc, cfg)
@@ -622,7 +715,7 @@ def analyze_doc(question: str, doc: dict, aspects: list[str], cfg: dict,
                 "stats": {"seconds": 0.0, "tokens_in": 0, "tokens_out": 0,
                           "cached": 0, "cost_usd": 0.0, "model": model}}
 
-    key = _doc_cache_key(question, doc, text, model, cfg)
+    key = _doc_cache_key(question, doc, text, model, cfg, lang)
     cached = None if cfg.get("no_cache") else cache_get(key)
     if cached:
         out = dict(cached)
@@ -634,7 +727,7 @@ def analyze_doc(question: str, doc: dict, aspects: list[str], cfg: dict,
         _log(user, question, out)                    # факт вызова в журнал, но с нулевой ценой
         return out
 
-    messages = _doc_prompt(question, aspects, doc, text, mode, cfg)
+    messages = _doc_prompt(question, aspects, doc, text, mode, cfg, lang)
     res: dict = {}
     try:
         res = _chat(messages, model=model, max_tokens=max_out)
@@ -733,12 +826,20 @@ def _synth_prompt(question: str, aspects: list[str], results: list[dict],
         "5. Не пересказывай документы по одному: отчёт нужен по аспектам.\n\n"
         "РЕЗУЛЬТАТЫ:\n{results}\n\n"
         "НЕРЕЛЕВАНТНЫЕ:\n{rejected}\n")
+    lang_name = _lang_label(lang)
     filled = (template
               .replace("{question}", question)
               .replace("{aspects}", "; ".join(aspects) or "—")
-              .replace("{language}", lang)
+              .replace("{language}", lang_name)
               .replace("{results}", _results_text(results))
               .replace("{rejected}", _rejected_text(rejected)))
+    if "{language}" not in template:
+        filled += f"\n\nЯзык ответа — {lang_name}: на нём пиши весь отчёт."
+    if "цитат" not in template.lower():
+        # Цитаты в сводке не переводятся никогда: переводится только текст отчёта.
+        filled += ("\n\nЦитаты из результатов приводи дословно на языке оригинала и НЕ переводи "
+                   "их на язык ответа: переводится только сам отчёт, цитаты остаются как "
+                   "в документе (коды ФР/ФТ/ЧТЗ, номера и даты — всегда как есть).")
     return [{"role": "user", "content": filled}]
 
 
@@ -913,16 +1014,29 @@ def _sha(text: str) -> str:
     return hashlib.sha1((text or "").encode("utf-8", "replace")).hexdigest()
 
 
-def _doc_cache_key(question: str, doc: dict, text: str, model: str, cfg: dict) -> str:
-    """Ключ кэша: вопрос + документ + ЕГО ТЕКСТ + модель + шаблон промпта.
+def _doc_cache_key(question: str, doc: dict, text: str, model: str, cfg: dict,
+                   lang: str = "") -> str:
+    """Ключ кэша: вопрос + документ + ЕГО ТЕКСТ + модель + шаблон + язык/цитаты.
 
     Хеш текста, а не doc_id: после переиндексации документ с тем же ключом может
-    содержать другой текст, и старый анализ к нему не относится.
+    содержать другой текст, и старый анализ к нему не относится. Язык синтеза и
+    режим цитат входят в ключ: шаблон от них не меняется, а ответ — да (иначе после
+    смены языка вернулся бы старый разбор на прежнем языке).
     """
     prompt = str((cfg.get("prompt") or {}).get("doc") or "")
+    try:
+        quotes = "1" if config.translate_citations() else "0"
+    except Exception:                              # noqa: BLE001
+        quotes = "?"
+    try:
+        cit_lang = str(config.citations_language() or "")
+    except Exception:                              # noqa: BLE001
+        cit_lang = ""
     raw = "\x1f".join([_sha(" ".join((question or "").lower().split())),
                        str(doc.get("source") or ""), str(doc.get("doc_id") or ""),
-                       _sha(text), str(model), _sha(prompt)])
+                       _sha(text), str(model), _sha(prompt),
+                       str(lang or ""), quotes, cit_lang,
+                       str(cfg.get("summary_sentences") or "")])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 

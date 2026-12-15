@@ -7,6 +7,7 @@ import hashlib
 import pathlib
 import re
 import threading
+import time
 import unicodedata
 
 CODE_RE = re.compile(r"\b[А-ЯЁ]{2,4}\d{2,3}\b")
@@ -44,15 +45,94 @@ def extract_codes(text: str) -> list[str]:
 
 
 @functools.lru_cache(maxsize=200_000)
+def _lemma_ru(word: str) -> str:
+    try:
+        import pymorphy3
+        return _analyzer().parse(word)[0].normal_form
+    except Exception:
+        return _fallback_stem(word)
+
+
+@functools.lru_cache(maxsize=200_000)
+def _lemma_en_cached(word: str) -> str:
+    return _lemma_en(word)
+
+
+def _en_lemmas_on() -> bool:
+    """Нужны ли английские основы: только мультиязычному поиску.
+
+    У проекта без англоязычных источников (Проект: кросс-язык выключен, английского в корпусе
+    почти нет) разбор латиницы ничего не даёт, зато потребовал бы пересчёта `text_lemma` у
+    всех фрагментов и обесценил бы кэш лемм. Поэтому разбор включается флагом профиля
+    `search.cross_language.enabled`: выключен → латиница остаётся как есть (прежнее поведение).
+    Флаг читается с задержкой 30 с, чтобы сборка не дёргала профиль на каждом фрагменте.
+    """
+    global _EN_ON, _EN_ON_TS
+    now = time.time()
+    if _EN_ON is None or now - _EN_ON_TS > 30:
+        try:
+            from . import config                     # ленивый импорт: убирает цикл
+            _EN_ON = bool(config.cross_language_settings().get("enabled"))
+        except Exception:                            # noqa: BLE001 — нет профиля: не разбираем
+            _EN_ON = False
+        _EN_ON_TS = now
+    return _EN_ON
+
+
 def _lemma(word: str) -> str:
     w = word.lower()
     if not re.search(r"[а-яё]", w):
+        return _lemma_en_cached(w) if _en_lemmas_on() else w
+    return _lemma_ru(w)
+
+
+# --------------------------------------------------------------- английские основы
+# Русский текст разбирает pymorphy3, английский до 15.12 не разбирался вовсе: слово
+# возвращалось как есть, и в FTS лежали формы («requirements», «transferred»,
+# «processors»). Из-за этого лексическая нога не находила английские словоформы, а
+# кросс-языковой проход по русскому корпусу опирался только на вектор. Для FTS нужна не
+# словарная лемма, а СОГЛАСОВАННОСТЬ индекса и запроса, поэтому английский идёт через
+# Snowball (Porter2): и текст, и запрос усекаются одинаково.
+_LEMMA_VERSION = "2"       # входит в ключ кэша, только когда включён разбор латиницы
+_EN_STEM = None
+_EN_ON = None              # кэш флага профиля (см. _en_lemmas_on)
+_EN_ON_TS = 0.0
+
+
+def _en_stemmer():
+    global _EN_STEM
+    if _EN_STEM is None:
+        try:
+            import snowballstemmer
+            _EN_STEM = snowballstemmer.stemmer("english")
+        except Exception:                       # нет пакета — работает фолбэк
+            _EN_STEM = False
+    return _EN_STEM
+
+
+_EN_SUFFIXES = ("ational", "ization", "ations", "ingly", "edly", "ments", "ment", "ness",
+                "ities", "ity", "ies", "ing", "ers", "er", "ed", "es", "s", "ly", "al")
+
+
+def _fallback_stem_en(w: str) -> str:
+    for suf in _EN_SUFFIXES:
+        if len(w) - len(suf) >= 3 and w.endswith(suf):
+            return w[: -len(suf)]
+    return w
+
+
+def _lemma_en(word: str) -> str:
+    """Основа английского слова. Коды и числа не трогаем: «FRC01», «1c», «2026»."""
+    w = word.lower()
+    if len(w) <= 3 or any(ch.isdigit() for ch in w):
         return w
-    try:
-        import pymorphy3
-        return _analyzer().parse(w)[0].normal_form
-    except Exception:
-        return _fallback_stem(w)
+    stemmer = _en_stemmer()
+    if stemmer:
+        try:
+            return stemmer.stemWord(w)
+        except Exception:                       # noqa: BLE001 — падение стеммера не критично
+            pass
+    return _fallback_stem_en(w)
 
 
 @functools.lru_cache(maxsize=1)
@@ -121,7 +201,12 @@ _PENDING: dict[str, str] = {}
 
 
 def _text_key(text: str) -> str:
-    return hashlib.md5(text.strip().lower().encode("utf-8")).hexdigest()
+    # Режим разбора латиницы входит в ключ, только когда он включён: с выключенным флагом
+    # ключ совпадает с прежним, и накопленный кэш (~99 тыс. текстов) остаётся годным.
+    body = text.strip().lower()
+    if _en_lemmas_on():
+        body = f"v{_LEMMA_VERSION}|{body}"
+    return hashlib.md5(body.encode("utf-8")).hexdigest()
 
 
 def _cache_con():

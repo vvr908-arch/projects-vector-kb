@@ -786,6 +786,7 @@ function initFilters() {
       toast('Не удалось прогреться: ' + (e.message || e));
     }
   };
+  $('#setupBtn').onclick = () => document.dispatchEvent(new CustomEvent('kb:setup-open'));
   $('#addSrc').onclick = () => openSourceDialog(null);
 }
 

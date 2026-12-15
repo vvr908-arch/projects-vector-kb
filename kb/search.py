@@ -1487,7 +1487,8 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
            respect_codes: bool = True, date_from=None, date_to=None,
            has_attachments=None, space=None, section=None, under=None,
            docs=None, author_role: str | None = None, deep: int | None = None,
-           wider: bool = False, definition: bool | None = None) -> list[dict]:
+           wider: bool = False, definition: bool | None = None,
+           intent_plan: dict | None = None) -> list[dict]:
     _TID = _trace_id()          # KB_TRACE_ID=<id> — печатать путь фрагмента по этапам
     con = store.connect()
     LAST_TIMINGS.clear()
@@ -1498,7 +1499,16 @@ def hybrid(query: str, k: int = config.TOP_K, *, source=None, chtz=None, bp=None
         # Как понять запрос: определение (тогда ищем термин, а не всю фразу) и нужен ли
         # перевод на язык корпуса. Решение принимается ДО expand и до лемматизации:
         # именно служебные слова «определение»/«definition» портили и вектор, и гейт.
-        qp = query_intent.plan(query, force=definition)
+        qp = dict(intent_plan) if intent_plan else query_intent.plan(query, force=definition)
+        if intent_plan is not None:
+            # Наследование интента: вызывающий (скрининг «Анализа», исследование) планирует
+            # вопрос ОДИН раз — по формулировке пользователя — и передаёт готовый план
+            # каждому языковому варианту. Без этого каждый перевод планировался заново, и
+            # режим «определение», порог и буст зависели от языка варианта; включённый
+            # кросс-язык порождал ещё и обратные переводы (вариант × язык × источник).
+            # Свои переводы такому вызову не нужны: языки уже перечислены вызывающим.
+            qp["alt_queries"] = []
+            qp["alt_query"] = None
         LAST_PLAN.clear()
         LAST_PLAN.update(qp)
         definition_term = qp.get("term") or "" if qp.get("intent") == "definition" else ""

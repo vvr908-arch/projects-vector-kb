@@ -63,10 +63,16 @@ def _quote_rules(translate: bool, code: str, target_code: str | None = None) -> 
     target_code = (target_code or config.citations_language()).strip().lower()
     if target_code in ("", "synth"):
         target = "язык ответа" if code == "auto" else f"язык синтеза ({_lang_name(code)})"
+        target_lang = _lang_name(code)
+    elif target_code == "original":
+        # профиль говорит original, а флаг включён через окружение — переводить некуда
+        return _fmt(tpl.get("quote_off") or "", target="", language=_lang_name(code),
+                    code=code)
     else:
         target = f"язык {_lang_name(target_code)} ({target_code})"
-    return _fmt(tpl.get("quote_on") or "", target=target, language=_lang_name(code),
-                code=code)
+        target_lang = _lang_name(target_code)
+    return _fmt(tpl.get("quote_on") or "", target=target, target_lang=target_lang,
+                language=_lang_name(code), code=code)
 
 
 SYSTEM = """Ты — ассистент по проекту внедрения {INTRO}. Отвечай ТОЛЬКО по приведённым фрагментам.

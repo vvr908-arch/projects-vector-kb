@@ -8,7 +8,7 @@ import { watchJob, jobView } from './jobs.js';
 let wiz = null;                 // { overlay, step, state, jobId, logLines, state2 }
 const LEVEL = { ok: ['ok', 'ок'], warn: ['warn', 'внимание'], fail: ['bad', 'ошибка'] };
 
-const STEP_TITLES = ['Проверка окружения', 'Провайдер и модель', 'Индекс', 'Первый источник', 'Языки', 'Исследование'];
+const STEP_TITLES = ['Проверка окружения', 'Провайдер и модель', 'Индекс', 'Первый источник', 'Языки', 'Исследование', 'Анализ'];
 
 // Шаблоны правил синтеза и фразы отказа: правятся на шаге «Языки»
 const PROMPT_FIELDS = [
@@ -79,7 +79,7 @@ function askDiscard(markDismissed) {
   if (!wiz) return;
   const dlg = wiz.overlay.querySelector('.dialog');
   if (!dlg || dlg.querySelector('#wizDirty')) return;
-  const saveBtn = dlg.querySelector('#wSave, #lgSave, #rsSave');
+  const saveBtn = dlg.querySelector('#wSave, #lgSave, #rsSave, #anSave');
   const bar = el('div', 'dlg-dirty');
   bar.id = 'wizDirty';
   bar.innerHTML = '<span class="msg"><b>Есть несохранённые изменения.</b>' +
@@ -153,7 +153,8 @@ function go(step) {
   else if (step === 3) drawIndex();
   else if (step === 4) drawFirstSource();
   else if (step === 5) drawLanguage();
-  else drawResearch();
+  else if (step === 6) drawResearch();
+  else drawAnalysis();
 }
 
 function nav(extraHtml, opts = {}) {
@@ -354,15 +355,28 @@ function attachWizJob(job) {
 
 function drawFirstSource() {
   const body = wiz.overlay.querySelector('#wizBody');
-  const items = (wiz.state && wiz.state.counts && wiz.state.counts.sources) || 0;
+  const counts = (wiz.state && wiz.state.counts) || {};
+  const items = counts.sources || 0;      // свои источники: папки, добавленные руками
+  const corpora = counts.corpora || 0;    // корпуса из профиля проекта, уже в индексе
+  // «источников в реестре: 0» на полной базе читалось как поломка: у проекта с профилем
+  // (префикс) 27 корпусов приходят из project.yaml, а реестр пуст. Показываем оба числа.
   body.innerHTML =
-    '<div class="wiz-intro">Дальше — источник: папка с документами проекта. ' +
+    '<div class="wiz-intro">' +
+    (corpora > 0
+      ? `База уже наполнена: корпусов в индексе ${nfmt(corpora)}. `
+      : 'Дальше — источник: папка с документами проекта. ') +
     'Загрузите файлы (docx, pdf, md, txt, html, csv, json, rtf, xlsx) — база сама нарежет их ' +
     'на фрагменты, посчитает эмбеддинги и добавит в поиск.</div>' +
-    `<div class="mini">источников в реестре: ${nfmt(items)}</div>` +
-    '<ol class="wiz-next"><li>Создайте источник и загрузите 2–3 файла.</li>' +
-    '<li>Проверьте поиск: код ФР, объект метаданных, формулировку из документа.</li>' +
-    '<li>Ночной прогон (<b>python -m kb.night_run</b>) дополнит базу Confluence, почтой и чатами.</li></ol>';
+    `<div class="mini">своих источников (папок): ${nfmt(items)} · корпусов в индексе: ${nfmt(corpora)}</div>` +
+    '<ol class="wiz-next">' +
+    (corpora > 0
+      ? '<li>Свой источник нужен для папки с документами, которой нет в профиле проекта.</li>' +
+        '<li>Проверьте поиск: код ФР, объект метаданных, формулировку из документа.</li>' +
+        '<li>Ночной прогон (<b>python -m kb.night_run</b>) обновляет корпуса профиля: Confluence, почту, чаты.</li>'
+      : '<li>Создайте источник и загрузите 2–3 файла.</li>' +
+        '<li>Проверьте поиск: код ФР, объект метаданных, формулировку из документа.</li>' +
+        '<li>Ночной прогон (<b>python -m kb.night_run</b>) дополнит базу Confluence, почтой и чатами.</li>') +
+    '</ol>';
   nav('<button class="btn primary" id="wNewSource">Создать источник</button>');
   wiz.overlay.querySelector('#wNewSource').onclick = () => {
     close(true);
@@ -679,6 +693,101 @@ async function saveResearch() {
     toast('настройки исследования сохранены в project.yaml');
   } catch (e) {
     toast(e.message || 'не удалось сохранить настройки исследования');
+  }
+}
+
+// ------------------------------------------------------------------ шаг 7: анализ документов
+
+// Режим «анализ» (кнопки «Заполнить фильтр по запросу» и «Анализ подобранных документов»)
+// живёт на секции профиля analysis, а не research: свои шаблоны промптов и свои лимиты.
+// Правятся здесь, сохраняются в project.yaml (analysis.prompt.doc / analysis.prompt.synth).
+async function drawAnalysis() {
+  const body = wiz.overlay.querySelector('#wizBody');
+  body.innerHTML = '<div class="loading">читаю настройки анализа…</div>';
+  try {
+    wiz.analysis = await api('/api/settings/analysis');
+  } catch (e) {
+    body.innerHTML = `<div class="err">${escapeHtml(e.message || e)}</div>`;
+    return;
+  }
+  if (wiz) renderAnalysis();
+}
+
+function renderAnalysis() {
+  if (!wiz || !wiz.analysis) return;
+  const s = wiz.analysis;
+  const prompts = s.prompt || {};
+  const body = wiz.overlay.querySelector('#wizBody');
+
+  body.innerHTML =
+    '<div class="wiz-intro">Режим «анализ»: кнопка <b>«Анализ подобранных документов»</b> ' +
+    'отправляет в модель каждый документ из отбора целиком, отдельным вызовом, а затем ' +
+    'собирает сводный отчёт по аспектам. Промпты ниже сохраняются в <b>project.yaml</b> ' +
+    '(секция <code>analysis:</code>) и действуют сразу — перезапуск не нужен; кэш разборов ' +
+    'после правки шаблона не переиспользуется.</div>' +
+
+    '<div class="two">' +
+      '<label class="field"><span>Предложений в summary на документ ' +
+      '<span class="hint">1–12; больше — развёрнутее разбор каждого документа</span></span>' +
+      `<input id="anSentences" type="number" min="1" max="12" step="1" ` +
+      `value="${escapeHtml(String(s.summary_sentences || 3))}"></label>` +
+      '<span></span>' +
+    '</div>' +
+
+    '<details class="wiz-det" open><summary>Промпт разбора одного документа ' +
+    '<span class="mini">{question} {aspects} {language} {summary_sentences} {document}</span>' +
+    '</summary>' +
+    `<textarea id="anPromptDoc" rows="14">${escapeHtml(prompts.doc || '')}</textarea>` +
+    '<div class="mini">Плейсхолдер {document} обязателен: вместо него подставляется текст ' +
+    'документа. {QUOTE_RULES} — правило цитат из настроек шага «Языки» (перевод цитат ' +
+    'включён или нет), {summary_sentences} — число из поля выше. Отсутствующие ' +
+    'плейсхолдеры язык/цитаты/развёрнутость дописываются к промпту автоматически.</div></details>' +
+
+    '<details class="wiz-det"><summary>Промпт сводного отчёта ' +
+    '<span class="mini">{question} {aspects} {language} {results} {rejected}</span></summary>' +
+    `<textarea id="anPromptSynth" rows="14">${escapeHtml(prompts.synth || '')}</textarea>` +
+    '<div class="mini">Сюда приходят готовые находки по документам, а не полные тексты ' +
+    '({results} — находки, {rejected} — документы, признанные нерелевантными).</div></details>';
+
+  nav('<button class="btn primary" id="anSave">Сохранить</button>' +
+      '<button class="btn" id="anReset" title="Перечитать из project.yaml">Отменить правки</button>');
+  wiz.overlay.querySelector('#anReset').onclick = () => drawAnalysis();
+  wiz.overlay.querySelector('#anSave').onclick = () => saveAnalysis();
+}
+
+function readAnalysis() {
+  const body = wiz.overlay.querySelector('#wizBody');
+  const val = (id) => body.querySelector('#' + id).value.trim();
+  const sentences = Number(val('anSentences'));
+  return {
+    summary_sentences: Number.isFinite(sentences) ? Math.round(sentences) : 3,
+    prompt: { doc: val('anPromptDoc'), synth: val('anPromptSynth') }
+  };
+}
+
+async function saveAnalysis() {
+  if (!wiz) return;
+  const payload = readAnalysis();
+  if (!(payload.summary_sentences >= 1 && payload.summary_sentences <= 12)) {
+    toast('предложений в summary: от 1 до 12');
+    return;
+  }
+  if (!payload.prompt.doc || !payload.prompt.synth) {
+    toast('промпт разбора документа и промпт сводного отчёта не могут быть пустыми');
+    return;
+  }
+  if (!payload.prompt.doc.includes('{document}')) {
+    toast('в промпте разбора нет плейсхолдера {document}: документ не попадёт в запрос');
+    return;
+  }
+  try {
+    wiz.analysis = await api('/api/settings/analysis',
+                             { method: 'POST', body: JSON.stringify(payload) });
+    renderAnalysis();
+    markClean();
+    toast('промпты анализа сохранены в project.yaml');
+  } catch (e) {
+    toast(e.message || 'не удалось сохранить настройки анализа');
   }
 }
 

@@ -365,6 +365,30 @@ def _cache_write(key: str, value: dict) -> None:
 
 # --- план поиска --------------------------------------------------------------
 
+def _confirm_definition(q: str, lang: str, langs: list[str], target: str) -> bool:
+    """Подтвердить режим «определение» переводом самого вопроса.
+
+    Зачем: паттерны определений двуязычные, но английские шире — «what are the … requirements»
+    срабатывает как определение, а русская формулировка той же мысли («какие требования …») —
+    нет. Тогда один смысл даёт разный режим и разную выдачу в зависимости от языка запроса.
+    Правило: определение подтверждено, если перевод вопроса — полноценная фраза (≥3 слов) и
+    хотя бы один паттерн в нём срабатывает. Короткий перевод (термин, аббревиатура вроде «SROI»)
+    ничего не опровергает: у «что такое SROI» перевод может прийти просто как «SROI».
+    """
+    other = next((x for x in langs if x != lang), target)
+    if not other or other == lang:
+        return True
+    try:
+        probe = translate(q, other, lang)
+    except Exception:                            # noqa: BLE001 — нет перевода: доверяем паттерну
+        return True
+    if not probe:
+        return True
+    if len(probe.split()) < 3:                   # термин/аббревиатура — не опровержение
+        return True
+    return detect_definition(probe).get("intent") == "definition"
+
+
 def plan(query: str, *, force: bool | None = None) -> dict:
     """Как искать этот запрос: интент, термин, язык, перевод.
 
@@ -401,6 +425,15 @@ def plan(query: str, *, force: bool | None = None) -> dict:
     if not langs:
         langs = [str(cl.get("target_lang") or "en").lower()]
     target = langs[0] if langs else "en"
+    # Интент обязан не зависеть от языка формулировки: «что такое SROI» и «what is SROI» —
+    # один и тот же запрос. Паттерны определений двуязычные и на английском шире
+    # («what are …» ловит и «what are the requirements for …»), поэтому режим подтверждается
+    # переводом самого вопроса: если перевод — фраза и паттерны в нём не срабатывают,
+    # значит поймали формулировку, а не смысл → обычный поиск.
+    if det["intent"] == "definition" and not _confirm_definition(q, lang, langs, target):
+        det = {**det, "intent": "search", "term": "",
+               "reason": "перевод вопроса не подтвердил определение"} | {
+                   "unconfirmed": det.get("reason") or ""}
     apply_to = str(cl.get("apply_to") or "all").lower()
     base = det["term"] if det["intent"] == "definition" and det["term"] else q
     alts: list[dict] = []
@@ -425,6 +458,7 @@ def plan(query: str, *, force: bool | None = None) -> dict:
            "alt_queries": alts,
            "translated": bool(alts),
            "reason": det.get("reason") or "",
+           "unconfirmed": det.get("unconfirmed", ""),
            "wrapped": det.get("wrapped") or ""}
     with _LOCK:
         _PLAN_CACHE[key] = dict(out)
