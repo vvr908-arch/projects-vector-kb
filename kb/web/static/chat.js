@@ -225,21 +225,41 @@ function fragsBlock(data) {
 // renderRich размечает метки как .cite[data-src=N] без адреса: сам адрес знает
 // сервер (блок источников), в тексте цитаты его нет. Работает и для «Синтеза»,
 // и для «Исследования» — разметку делает один и тот же answerBlock.
+//
+// Ссылка ставится ВСЕГДА, даже когда внешнего адреса у источника нет (чаты
+// Telegram: meta.url пуст у всех фрагментов). Тогда цитата ведёт внутрь базы —
+// openChunk(ids[0]) открывает панель фрагмента. Иначе получалось, что половина
+// цитат в ответе — просто текст в квадратных скобках, и проверить их нечем.
+function citationHref(s) {
+  if (!s) return null;
+  const ids = (s.ids || []).filter((x) => x != null && x !== '');
+  if (s.url) return { href: s.url, external: true, chunk: '' };
+  if (ids.length) return { href: '#' + ids[0], external: false, chunk: String(ids[0]) };
+  return null;
+}
+
 function linkCitations(root, sources) {
-  const url = {};
-  (sources || []).forEach((s) => { if (s && s.url) url[Number(s.n)] = s.url; });
+  const byN = {};
+  (sources || []).forEach((s) => { if (s) byN[Number(s.n)] = s; });
   root.querySelectorAll('.cite[data-src]').forEach((node) => {
     if (node.tagName === 'A') return;           // модель уже дала [S1](адрес)
-    const href = url[Number(node.dataset.src)];
-    if (!href) return;
+    const s = byN[Number(node.dataset.src)];
+    const target = citationHref(s);
+    if (!target) return;
     const a = document.createElement('a');
     a.className = 'cite';
     a.dataset.src = node.dataset.src;
-    a.href = href;
-    a.target = '_blank';
-    a.rel = 'noopener';
-    a.title = 'Открыть источник S' + node.dataset.src;
+    a.href = target.href;
     a.textContent = node.textContent;
+    if (target.external) {
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.title = 'Открыть источник S' + node.dataset.src;
+    } else {
+      a.dataset.chunk = target.chunk;
+      a.title = 'Открыть фрагмент ' + target.chunk + ' в базе (S' + node.dataset.src + ')';
+      a.onclick = (e) => { e.preventDefault(); openChunk(Number(target.chunk)); };
+    }
     node.replaceWith(a);
   });
 }
@@ -260,14 +280,27 @@ function answerBlock(data) {
         s.fr ? 'ФР ' + s.fr : '',
         s.page ? 'стр. ' + s.page : ''
       ].filter(Boolean).join(' · ');
+      const ids = (s.ids || []).filter((x) => x != null && x !== '');
+      const inner = citationHref(s);           // url источника либо первый фрагмент в базе
+      const jumpAttr = (!s.url && inner)
+        ? ` href="#${escapeHtml(inner.chunk)}" data-chunk="${escapeHtml(inner.chunk)}"`
+          + ` title="Открыть фрагмент ${escapeHtml(inner.chunk)} в базе (S${s.n})"`
+        : '';
+      const kCls = (!s.url && inner) ? 'k cite-in' : 'k';
+      const tCls = (!s.url && inner) ? 't cite-in' : 't';
       row.innerHTML = (s.url
           ? `<a class="k" href="${escapeHtml(s.url)}" target="_blank" rel="noopener" title="Открыть источник S${s.n}">S${s.n}</a>`
-          : `<span class="k">S${s.n}</span>`) + '<span>' +
+          : (jumpAttr ? `<a class="${kCls}"${jumpAttr}>S${s.n}</a>` : `<span class="k">S${s.n}</span>`)) + '<span>' +
         (s.url
           ? `<a class="t" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(s.title || s.label)}</a>`
-          : `<span class="t">${escapeHtml(s.title || s.label)}</span>`) +
+          : (jumpAttr ? `<a class="${tCls}"${jumpAttr}>${escapeHtml(s.title || s.label)}</a>`
+                      : `<span class="t">${escapeHtml(s.title || s.label)}</span>`)) +
         (meta ? ' · ' + escapeHtml(meta) : '') +
         '</span>';
+      // клик по плашке/названию источника без внешнего адреса открывает фрагмент
+      row.querySelectorAll('a.cite-in').forEach((a) => {
+        a.onclick = (e) => { e.preventDefault(); openChunk(Number(a.dataset.chunk)); };
+      });
       if (s.url) {
         const a = document.createElement('a');
         a.className = 'u';
@@ -276,6 +309,21 @@ function answerBlock(data) {
         a.rel = 'noopener';
         a.textContent = '↗';
         row.appendChild(a);
+      }
+      // переход внутрь базы: внешней ссылки у источника может не быть вовсе
+      // (у чатов Telegram url пустой, у писем бывает закрытый ящик), а посмотреть
+      // сам фрагмент нужно — id приходят с сервера в `ids` (см. service._groups_payload).
+      // Без этого в режиме «Синтез» лента фрагментов скрыта и внутрь базы попасть нечем.
+      if (ids.length) {
+        const jumps = el('span', 'src-jump');
+        ids.slice(0, 4).forEach((id) => {
+          const btn = el('button', 'btn tiny', 'фрагмент ' + id);
+          btn.title = 'Открыть фрагмент ' + id + ' в панели фрагмента';
+          btn.onclick = () => openChunk(Number(id));
+          jumps.appendChild(btn);
+        });
+        if (ids.length > 4) jumps.appendChild(el('span', 'hit-note', '+' + (ids.length - 4)));
+        row.appendChild(jumps);
       }
       srcs.appendChild(row);
     });
@@ -315,6 +363,7 @@ function planBlock(plan) {
   const box = el('div', 'view-plan bubble');
   const head = el('div', 'plan-h');
   head.innerHTML = `<b>План исследования</b> · аспектов: ${subs.length}` +
+    (plan && plan.ai ? ' · <span class="plan-ai">ИИ-поиск</span>' : '') +
     (plan && plan.shape ? ' · ' + escapeHtml(plan.shape) : '');
   box.appendChild(head);
   subs.forEach((s, i) => {
@@ -418,6 +467,9 @@ export function currentParams(query, k) {
     author: splitAuthorList(state.author),
     role: state.authorRole || '',
     att: state.onlyAtt ? 1 : '',
+    // «ИИ-поиск»: флаг действует в режиме «Исследование» — план строит модель,
+    // аспекты определяются по смыслу вопроса. В прочих режимах сервер его игнорирует.
+    ai: state.aiSearch ? 1 : '',
     // язык синтеза и перевод цитат: 0 — явное «выключено», пусто — значение профиля
     lang: state.lang || '',
     tq: state.translateQuotes ? 1 : 0,
@@ -552,7 +604,9 @@ function askStream(query, msg, stageText) {
 // из текста модели.
 function researchStream(query, msg) {
   if (eventSource) { eventSource.close(); eventSource = null; }
-  const pending = stageLine(msg, 'разбираю вопрос на аспекты…');
+  const ai = !!state.aiSearch;
+  const pending = stageLine(msg, ai ? 'ИИ разбирает запрос на аспекты…'
+                                    : 'разбираю вопрос на аспекты…');
   const url = '/api/research/stream?' + qs(currentParams(query, state.k));
   const es = new EventSource(url);
   eventSource = es;
@@ -563,7 +617,10 @@ function researchStream(query, msg) {
   es.addEventListener('stage', (ev) => {
     const d = JSON.parse(ev.data);
     if (!pending.parentElement) return;
-    if (d.stage === 'plan') line().textContent = 'разбираю вопрос на аспекты…';
+    if (d.stage === 'plan') {
+      line().textContent = ai ? 'ИИ определяет аспекты по смыслу…'
+                              : 'разбираю вопрос на аспекты…';
+    }
     else if (d.stage === 'search') line().textContent = 'ищу по аспектам…';
     else if (d.stage === 'synth') {
       line().textContent = `нашёл ${d.found} фрагм., синтезирую ответ по разделам…`;
@@ -851,7 +908,17 @@ export function applyMode(mode, { rerun = true } = {}) {
   document.querySelectorAll('#modeSeg button').forEach((b) => {
     b.classList.toggle('on', b.dataset.mode === mode);
   });
-  $('#modeHint').textContent = MODES[mode].hint;
+  $('#modeHint').textContent = (mode === 'research' && state.aiSearch)
+    ? 'ИИ-поиск: аспекты определяет модель по смыслу вопроса'
+    : MODES[mode].hint;
+  // «ИИ-поиск» — свойство только исследования: в других режимах кнопку убираем,
+  // иначе включённый флаг выглядит работающим, хотя сервер его игнорирует
+  const aiBtn = $('#aiToggle');
+  if (aiBtn) {
+    aiBtn.hidden = mode !== 'research';
+    aiBtn.classList.toggle('on', !!state.aiSearch);
+    aiBtn.setAttribute('aria-checked', state.aiSearch ? 'true' : 'false');
+  }
   $('#composerMode').textContent = MODES[mode].composer;
   // строка «выбрано» показывает язык синтеза только в режиме «Синтез»: сообщаем
   // панели о смене режима, чтобы она перерисовала подпись (syncScope в app.js)
@@ -868,6 +935,25 @@ export function applyMode(mode, { rerun = true } = {}) {
     // только обработчик 'hits' внутри потока — своя плашка оставалась крутиться навсегда.
     askStream(lastQuery, lastMessage, 'синтезирую по найденным фрагментам…');
   }
+}
+
+// -------------------------------------------------------------- флаг «ИИ-поиск»
+// Свойство режима «Исследование»: план строит модель, и аспекты она называет сама
+// по смыслу вопроса, а не по списку research.facets. Флаг уходит в запрос как `ai`;
+// при выключенном флаге путь прежний — шаблонный план с аспектами профиля.
+function applyAiSearch(on) {
+  state.aiSearch = !!on;
+  const btn = $('#aiToggle');
+  if (btn) {
+    btn.classList.toggle('on', state.aiSearch);
+    btn.setAttribute('aria-checked', state.aiSearch ? 'true' : 'false');
+  }
+  if (state.mode === 'research') {
+    $('#modeHint').textContent = state.aiSearch
+      ? 'ИИ-поиск: аспекты определяет модель по смыслу вопроса'
+      : MODES.research.hint;
+  }
+  try { localStorage.setItem('kb.ai', state.aiSearch ? '1' : '0'); } catch (e) { /* приватный режим */ }
 }
 
 // ------------------------------------------------- режим «показывать целиком»
@@ -918,7 +1004,11 @@ export function initChat() {
   $('#fullToggle').onclick = () => applyFullMode(!fullMode);
   try {
     if (localStorage.getItem('kb.full') === '1') applyFullMode(true);
+    // «ИИ-поиск» — запомненный выбор: применим до первого переключения режима,
+    // чтобы кнопка и подсказка сразу показывали действительное состояние
+    if (localStorage.getItem('kb.ai') === '1') applyAiSearch(true);
   } catch (e) { /* приватный режим */ }
+  $('#aiToggle').onclick = () => applyAiSearch(!state.aiSearch);
   $('#send').onclick = send;
   // После поиска фокус стоит на первом найденном фрагменте — и печатный символ,
   // набранный в этот момент, должен попасть в поле вопроса, а не потеряться.
@@ -962,4 +1052,12 @@ export function initChat() {
     $('#q').value = chip.dataset.q || chip.title || chip.textContent;
     send();
   });
+
+  // deep-link на фрагмент: /?chunk=6741 — так в боте оформлены ссылки «[S1]» для
+  // источников без внешнего адреса (чаты Telegram). Без этого ссылка из Telegram
+  // открывала бы панель, но не сам фрагмент.
+  try {
+    const cid = Number(new URLSearchParams(location.search).get('chunk') || 0);
+    if (cid > 0) openChunk(cid);
+  } catch (e) { /* старый браузер без URLSearchParams — панель просто откроется */ }
 }

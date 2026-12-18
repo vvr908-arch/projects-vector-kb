@@ -138,30 +138,43 @@ def _heuristic_plan(question: str, facets: list[str], cap: int) -> dict:
 
 
 def make_plan(question: str, *, max_subqueries: int | None = None,
-              model: str | None = None, use_model: bool = True) -> dict:
+              model: str | None = None, use_model: bool = True,
+              ai: bool = False) -> dict:
     """Разобрать вопрос на 2–N поисковых запросов-аспектов.
 
     Сначала модель (дешёвая по умолчанию), при любом сбое — эвристика. План
     кэшируется вызывающим слоем не здесь: у CLI/бота он одноразовый.
+
+    `ai=True` — флаг «ИИ-поиск»: список аспектов профиля НЕ используется, модель
+    сама понимает смысл вопроса и сама называет аспекты (`prompt.plan_ai`).
+    `facets` остаются подсказкой только для обычного плана.
     """
     cfg = settings()
     cap = max(2, int(max_subqueries or cfg.get("max_subqueries") or 5))
-    facets = [str(x).strip() for x in (cfg.get("facets") or []) if str(x).strip()]
+    facets = [] if ai else [str(x).strip() for x in (cfg.get("facets") or [])
+                            if str(x).strip()]
     plan = {"question": question, "shape": "", "subqueries": [], "source": "",
-            "facets": facets, "reason": ""}
+            "facets": facets, "ai": bool(ai), "reason": ""}
     if not use_model:
         plan.update(_heuristic_plan(question, facets, cap))
         plan["reason"] = "план без модели"
         return plan
 
-    prompt = (cfg.get("prompt") or {}).get("plan") or ""
+    prompt = (cfg.get("prompt") or {}).get("plan_ai" if ai else "plan") or ""
+    if ai and not str(prompt).strip():
+        # профиль старше флага «ИИ-поиск»: своего шаблона ещё нет — берём общий,
+        # но facets в него не подставляем, модель определит аспекты сама
+        prompt = (cfg.get("prompt") or {}).get("plan") or ""
     if "{question}" not in str(prompt):
         # промпт из профиля могли отредактировать и потерять плейсхолдер: без него
         # модель получает задание без самого вопроса и возвращает пустой план
         prompt = str(prompt) + "\n\nВопрос: {question}"
+    hints = (", ".join(facets) if facets
+             else ("определи сам по смыслу вопроса" if ai else "основные аспекты темы"))
     user = (str(prompt).replace("{question}", question)
             .replace("{max}", str(cap))
-            .replace("{facets}", ", ".join(facets) or "основные аспекты темы"))
+            .replace("{facets}", hints)
+            .replace("{INTRO}", project_config.project_intro()))
     plan_model = (model or cfg.get("plan_model") or config.CHEAP_MODEL or config.CHAT_MODEL)
     try:
         res = _chat([{"role": "user", "content": user}], model=plan_model,
@@ -173,6 +186,8 @@ def make_plan(question: str, *, max_subqueries: int | None = None,
         return plan
 
     raw = data.get("subqueries") if isinstance(data, dict) else None
+    said = [str(x).strip() for x in ((data or {}).get("aspects") or [])
+            if str(x).strip()] if isinstance(data, dict) else []
     subs: list[dict] = []
     seen: set[str] = set()
     for item in (raw or []):
@@ -187,8 +202,13 @@ def make_plan(question: str, *, max_subqueries: int | None = None,
         if key in seen:
             continue
         seen.add(key)
-        subs.append({"q": q, "aspect": _clean_query(aspect) or (facets[len(subs)]
-                                                                if len(subs) < len(facets) else "")})
+        # имя аспекта: своё у запроса → из списка плана → из списка профиля
+        fallback = ""
+        if len(subs) < len(facets):
+            fallback = facets[len(subs)]
+        elif len(subs) < len(said):
+            fallback = said[len(subs)]
+        subs.append({"q": q, "aspect": _clean_query(aspect) or fallback})
         if len(subs) >= cap:
             break
     if not subs:
@@ -198,7 +218,9 @@ def make_plan(question: str, *, max_subqueries: int | None = None,
         return plan
     plan.update({"subqueries": subs, "source": "model",
                  "shape": str((data or {}).get("shape") or "").strip()[:300],
-                 "reason": f"план моделью {plan_model}",
+                 "aspects": said[:cap],
+                 "reason": (f"ИИ-поиск: аспекты определила модель {plan_model}"
+                            if ai else f"план моделью {plan_model}"),
                  "usage": res.get("usage_total") or res.get("usage") or {},
                  "model": res.get("model") or plan_model})
     return plan
@@ -368,12 +390,14 @@ def run(question: str, *, k: int | None = None, source=None, chtz=None, fr=None,
         lang: str | None = None, translate_quotes: bool | None = None,
         model: str | None = None, max_subqueries: int | None = None,
         plan: dict | None = None, plan_only: bool = False,
+        ai: bool = False,
         synth_hint: str | None = None, emit=None, docs=None) -> dict:
     """Провести исследование вопроса по базе.
 
     `emit(name, payload)` получает события для интерфейсов: `stage` (plan/search/
     synth), `plan`, `progress` (i, n, q), `merged` (сырые фрагменты + покрытие).
     `plan_only=True` — остановиться после плана (кнопка «показать план»).
+    `ai=True` — «ИИ-поиск»: аспекты определяет модель по смыслу вопроса.
     `synth_hint` — короткое указание к ответу (бот просит компактнее).
     """
     cfg = settings()
@@ -399,7 +423,7 @@ def run(question: str, *, k: int | None = None, source=None, chtz=None, fr=None,
             "plan_only": bool(plan_only)}
 
     send("stage", {"stage": "plan"})
-    plan = plan or make_plan(question, max_subqueries=max_subqueries)
+    plan = plan or make_plan(question, max_subqueries=max_subqueries, ai=ai)
     send("plan", plan)
     if plan_only:
         return {**base, "plan": plan, "coverage": [], "hits": [], "groups": [],

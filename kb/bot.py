@@ -179,18 +179,77 @@ def link(title: str, url: str | None) -> str:
     return f'<a href="{html.escape(url, quote=True)}">{safe_title}</a>'
 
 
+def chunk_ref(chunk_id) -> str | None:
+    """Текстовая ссылка на фрагмент для бота: `/id 8652`.
+
+    В Telegram внешнего адреса у чатов нет, а гиперссылку на локальную панель
+    оттуда не открыть (и не скопировать). Поэтому цитата сопровождается командой,
+    которую можно выделить, скопировать и вставить обратно боту: `/id 8652` —
+    покажет этот фрагмент целиком.
+    """
+    try:
+        cid = int(chunk_id)
+    except (TypeError, ValueError):
+        return None
+    return f"/id {cid}" if cid else None
+
+
+def cite_links(html_text: str, groups: list[dict]) -> str:
+    """Метки цитат `[S3]` в тексте ответа → ссылка на источник либо `/id N`.
+
+    Требование: цитата обязана быть проверяемой ВСЕГДА — и когда у документа есть
+    внешний адрес (Confluence, письмо, встреча), и когда его нет (чаты Telegram:
+    `meta.url` пуст). Во втором случае после метки ставится текстовая команда
+    `/id 8652` (в теге <code>: в Telegram тап по нему копирует), её вставляют
+    обратно боту и получают фрагмент. Нумерация — как в блоке «Источники».
+    """
+    if not html_text or not groups:
+        return html_text
+
+    def repl(match: re.Match) -> str:
+        out = []
+        for raw in re.findall(r"\d+", match.group(1) or ""):
+            n = int(raw)
+            if not 1 <= n <= len(groups):
+                out.append(f"[S{n}]")
+                continue
+            g = groups[n - 1]
+            ids = ([x for x in (g.get("ids") or []) if x]
+                   or [(g.get("first") or {}).get("id")])
+            if g.get("url"):
+                out.append(f'<a href="{esc(g["url"])}">[S{n}]</a>')
+                continue
+            ref = chunk_ref(ids[0] if ids else None)
+            out.append(f"[S{n}] <code>{esc(ref)}</code>" if ref else f"[S{n}]")
+        return ", ".join(out)
+
+    # «[S1]» и перечисление «[S1, S2]» / «[S1–S3]»: каждый номер получает свой адрес,
+    # иначе из пачки цитат команду получает только первая
+    return re.sub(r"\[\s*S(\d+(?:\s*[,;\u2013\u2014-]\s*S?\d+)*)\s*\]", repl, html_text)
+
+
 def format_sources(groups: list[dict], used: set[int] | None = None, limit: int = 6) -> str:
+    """Блок «Источники»: [Sn], название и номер фрагмента для команды `/id`.
+
+    `used` (номера, реально упомянутые в ответе) НЕ прячет источник: цитата из
+    документа обязана иметь свою строку, даже если документ ответа не содержит.
+    Лимит `limit` ограничивает только неупомянутые строки — иначе сообщение
+    разрастается, но процитированное исчезнуть не может.
+    """
     lines = ["<b>Источники:</b>"]
-    for i, g in enumerate(groups[:limit], 1):
-        if used and i not in used:
+    shown = 0
+    for i, g in enumerate(groups, 1):
+        must = bool(used and i in used)
+        if not must and shown >= limit:
             continue
+        shown += 1
         ids = [x for x in (g.get("ids") or []) if x] or [(g.get("first") or {}).get("id")]
         ids = [x for x in ids if x]
-        id_note = f" · id {ids[0]}" if ids else ""
-        # плашку [S1] тоже делаем ссылкой: в Telegram удобно тапнуть по метке,
-        # а не искать название в конце строки
+        # без внешнего адреса — текстовая команда, а не гиперссылка на локальную панель
+        ref = chunk_ref(ids[0] if ids else None) if not g.get("url") else None
+        id_note = f" · <code>{esc(ref)}</code>" if ref else (f" · id {ids[0]}" if ids else "")
         mark = link(f"[S{i}]", g.get("url")) if g.get("url") else f"[S{i}]"
-        lines.append(f"{mark} {link(g['label'], g.get('url'))}{esc(id_note)}")
+        lines.append(f"{mark} {link(g['label'], g.get('url'))}{id_note}")
     return "\n".join(lines)
 
 
@@ -245,6 +304,7 @@ def chat_state(chat_id: int | None) -> dict:
         st = CHAT_STATE[key] = {"hits": [], "groups": [], "query": "",
                                 "sources": [str(x) for x in (saved.get("sources") or [])],
                                 "mode": saved.get("mode") or None,
+                                "ai_research": bool(saved.get("ai_research")),
                                 "project": saved.get("project") or None}
     return st
 
@@ -352,6 +412,8 @@ def save_chat_state(chat_id: int | None) -> None:
         rec["sources"] = list(st["sources"])
     if st.get("mode"):
         rec["mode"] = st["mode"]
+    if st.get("ai_research"):
+        rec["ai_research"] = True     # «ИИ-поиск» для режима «исследование»
     if rec:
         SAVED[key] = rec
     else:
@@ -755,9 +817,12 @@ def mode_html(chat_id: int | None, arg: str) -> str:
         if "research" not in enabled_commands():
             note = "\n" + esc(st.get("mode_research_off") or
                               "режим «исследование» выключен в профиле (research.bot)")
+        ai_line = esc(st.get("mode_ai_line") or "").format(
+            state=esc(st["ai_on_short"] if state.get("ai_research") else st["ai_off_short"]))
         return trim(f"<b>{esc(st['mode_title'])}</b>\n"
-                    f"{esc(st['mode_current'])}: {esc(_mode_label(cur))}\n\n"
-                    + esc(st["mode_hint"]) + note)
+                    f"{esc(st['mode_current'])}: {esc(_mode_label(cur))}\n"
+                    + (ai_line + "\n" if ai_line else "")
+                    + "\n" + esc(st["mode_hint"]) + note)
     low = scopes.norm(arg)
     if low in ("поиск", "найти", "фрагмент", "фрагменты", "find", "search", "только"):
         new = "find"
@@ -774,6 +839,41 @@ def mode_html(chat_id: int | None, arg: str) -> str:
     remember(chat_id, [], [], "")          # выдача из прежнего режима к новому не относится
     save_chat_state(chat_id)
     return esc(st["mode_set"].format(mode=_mode_label(new)))
+
+
+# слова-переключатели для /ai: одна команда и на «включи», и на «выключи»
+AI_ON_WORDS = ("вкл", "включить", "включи", "включай", "ии", "on", "1", "да", "yes", "true")
+AI_OFF_WORDS = ("выкл", "выключить", "выключи", "выключай", "off", "0", "нет", "no", "false",
+                "снять", "сброс")
+
+
+def ai_html(chat_id: int | None, arg: str = "") -> str:
+    """`/ai` — «ИИ-поиск» для режима «исследование»: аспекты определяет модель.
+
+    Без флага план размазывает вопрос по списку `research.facets` из профиля; с флагом
+    модель сначала понимает смысл вопроса, сама называет аспекты (обычно 2–5) и сама
+    формулирует запросы. Флаг живёт за чатом и переживает перезапуск бота
+    (`kb/data/bot_state.json`), как /mode и /scope.
+    """
+    st = strings()
+    if not research_mod.bot_enabled():
+        return esc(st.get("mode_research_off") or
+                   "режим «исследование» выключен в профиле (research.bot)")
+    state = chat_state(chat_id)
+    cur = bool(state.get("ai_research"))
+    token = scopes.norm((arg or "").strip())
+    if not token:
+        new = not cur
+    elif token in AI_ON_WORDS:
+        new = True
+    elif token in AI_OFF_WORDS:
+        new = False
+    else:
+        return esc(st["ai_unknown"].format(arg=arg.strip()))
+    state["ai_research"] = new
+    save_chat_state(chat_id)
+    head = f"{st['ai_state']}: {st['ai_on_short'] if new else st['ai_off_short']}"
+    return esc(head + "\n\n" + (st["ai_on"] if new else st["ai_off"]))
 
 
 def _chunk_page(blocks: list[tuple[str, str]], offset: int, cont_cmd: str) -> str:
@@ -874,6 +974,26 @@ def chunk_html(chat_id: int | None, arg: str) -> str:
     return head_label + "\n\n" + _chunk_page([(chunk_title(h), text)], offset, f"/c {num}")
 
 
+def chunk_by_id_html(chunk_id: int, offset: int = 0) -> str:
+    """`/id N` — фрагмент по номеру, который бот печатает рядом с цитатой.
+
+    Номер берётся прямо из текста ответа (`[S5] /id 8652`): так цитату можно
+    проверить в самом Telegram — выделил команду, вставил, получил фрагмент.
+    `offset` — продолжение длинного текста: `/id 8652 2600`.
+    """
+    con = store.connect()
+    try:
+        found = store.get_chunks(con, [int(chunk_id)])
+    finally:
+        con.close()
+    ch = found.get(int(chunk_id))
+    if not ch:
+        return esc(f"фрагмент /id {chunk_id} в базе не найден")
+    head = f"<b>Фрагмент {chunk_id}</b>: {esc(search.describe(ch)[:200])}"
+    return head + "\n\n" + _chunk_page(
+        [(chunk_title(ch), (ch.get("text") or "").strip())], offset, f"/id {chunk_id}")
+
+
 def chunk_title(ch: dict, idx: int | None = None, total: int | None = None) -> str:
     parts = []
     if idx is not None and total:
@@ -958,6 +1078,17 @@ STRINGS: dict[str, dict] = {
         "mode_set": "режим: {mode} — так отвечаю на текст без команды",
         "mode_unknown": "не знаю режим «{arg}»: /mode поиск, /mode синтез или /mode исследование",
         "mode_research_off": "режим «исследование» выключен в профиле (research.bot или bot.disabled)",
+        "ai_state": "ИИ-поиск в исследовании",
+        "ai_on_short": "включён",
+        "ai_off_short": "выключен",
+        "ai_on": "ИИ-поиск включён: в режиме «исследование» модель сама понимает смысл вопроса " \
+                 "и сама называет аспекты (обычно 2–5), а не берёт список из профиля. " \
+                 "Разово, не меняя настройку: /research ai <вопрос>",
+        "ai_off": "ИИ-поиск выключен: аспекты плана берутся из списка профиля " \
+                  "(research.facets в настройках базы)",
+        "ai_hint": "/ai — переключить · /ai вкл | /ai выкл · разово: /research ai <вопрос>",
+        "ai_unknown": "не понял «{arg}»: /ai — переключить, /ai вкл, /ai выкл",
+        "mode_ai_line": "ИИ-поиск в исследовании: {state} · /ai — переключить",
         "find_nothing": "ничего не найдено",
         "find_hint": "/c N — полный текст фрагмента · /c SN — источника",
         "find_sources": "источники: {list}",
@@ -1036,6 +1167,17 @@ STRINGS: dict[str, dict] = {
         "mode_set": "mode: {mode} — replies to text without a command",
         "mode_unknown": "unknown mode “{arg}”: /mode find, /mode ask or /mode research",
         "mode_research_off": "research mode is disabled in the profile (research.bot or bot.disabled)",
+        "ai_state": "AI search in research",
+        "ai_on_short": "on",
+        "ai_off_short": "off",
+        "ai_on": "AI search is on: in research mode the model reads the question itself and " \
+                 "names the aspects (usually 2–5) instead of taking the profile list. " \
+                 "One-off, without changing the setting: /research ai <question>",
+        "ai_off": "AI search is off: plan aspects come from the profile list " \
+                  "(research.facets in the base settings)",
+        "ai_hint": "/ai — toggle · /ai on | /ai off · one-off: /research ai <question>",
+        "ai_unknown": "did not understand “{arg}”: /ai — toggle, /ai on, /ai off",
+        "mode_ai_line": "AI search in research: {state} · /ai — toggle",
         "find_nothing": "nothing found",
         "find_hint": "/c N — full fragment · /c SN — source",
         "find_sources": "sources: {list}",
@@ -1111,6 +1253,13 @@ COMMANDS: list[dict] = [
      "menu_en": ("mode", "Answer mode: synthesis, fragments or research"),
      "line": "/mode — режим ответа на текст: /mode поиск | /mode синтез | /mode исследование",
      "line_en": "/mode — reply mode for plain text: /mode find | /mode ask | /mode research"},
+    {"key": "ai", "names": ("ai", "ии", "иипоиск"),
+     "menu": ("ai", "ИИ-поиск: аспекты исследования по смыслу вопроса"),
+     "menu_en": ("ai", "AI search: research aspects from the question itself"),
+     "line": "/ai — ИИ-поиск в исследовании: аспекты определяет модель по смыслу вопроса "
+             "(вкл/выкл: /ai вкл, /ai выкл; разово: /research ai <вопрос>)",
+     "line_en": "/ai — AI search in research: the model names the aspects itself "
+                "(on/off: /ai on, /ai off; one-off: /research ai <question>)"},
     {"key": "project", "names": ("project",),
      "menu": ("project", "Проект базы: выбрать или снять"),
      "menu_en": ("project", "Knowledge-base project: select or clear"),
@@ -1170,10 +1319,12 @@ COMMANDS: list[dict] = [
      "line": "/usage [дней] — расход на ИИ по авторам (только владельцу)",
      "line_en": "/usage [days] — AI spend by user (owner only)"},
     {"key": "id", "names": ("id",),
-     "menu": ("id", "Мой user_id для настройки доступа"),
-     "menu_en": ("id", "My user_id for access setup"),
-     "line": "/id — ваш user_id и chat_id (для настройки доступа)",
-     "line_en": "/id — your user_id and chat_id (for access setup)"},
+     "menu": ("id", "Мой user_id; /id N — фрагмент из ответа"),
+     "menu_en": ("id", "My user_id; /id N — fragment from an answer"),
+     "line": "/id — ваш user_id и chat_id (для настройки доступа); "
+             "/id 8652 — фрагмент по номеру из ответа",
+     "line_en": "/id — your user_id and chat_id (for access setup); "
+                "/id 8652 — a fragment by the number printed in an answer"},
 ]
 
 
@@ -1345,29 +1496,35 @@ def mentioned_indices(groups: list[dict], answer: str) -> set[int]:
 
 
 def research_html(question: str, chat_id: int | None = None, allow: dict | None = None,
-                  user_id: int | None = None) -> str:
+                  user_id: int | None = None, ai: bool = False) -> str:
     """`/research` — исследование темы: план, поиск по аспектам, ответ по разделам.
 
     Отличие от `/ask` в том, что вопрос разбирается на аспекты и по каждому идёт
     отдельный поиск. План и покрытие показываем явно: иначе ответ выглядит как
     обычный, только длиннее, и непонятно, почему часть темы не раскрыта.
+
+    `ai=True` — «ИИ-поиск» (`/research ai …` или включённый `/ai`): аспекты называет
+    модель по смыслу вопроса, список `research.facets` не используется.
     """
     params = search_params(chat_id, allow, user_id)
     try:
         result = research_mod.run(
-            question, k=6, lang=config.synth_language(),
+            question, k=6, lang=config.synth_language(), ai=ai,
             synth_hint="Ответ дай компактно: до 20 строк, разделы — по аспектам плана.",
             **params)
     except Exception as exc:                       # noqa: BLE001 — сеть/ключ/режим выключен
         return esc(f"исследование не удалось: {type(exc).__name__}: {exc}")
     remember(chat_id, result.get("hits"), result.get("groups"), question)
 
-    blocks = ["<b>Исследование</b>"]
-    subs = (result.get("plan") or {}).get("subqueries") or []
+    plan = result.get("plan") or {}
+    blocks = ["<b>Исследование" + (" · ИИ-поиск" if ai else "") + "</b>"]
+    subs = plan.get("subqueries") or []
     if subs:
         blocks.append(esc(f"план: {len(subs)} аспект.") + "\n" + "\n".join(
             f"{i}. {esc(s.get('aspect') or 'аспект')} — «{esc(s.get('q') or '')}»"
             for i, s in enumerate(subs, 1)))
+    if plan.get("reason"):
+        blocks.append(esc(f"({plan['reason']})"))
     coverage = result.get("coverage") or []
     if coverage:
         if result.get("partial"):
@@ -1377,7 +1534,8 @@ def research_html(question: str, chat_id: int | None = None, allow: dict | None 
             blocks.append(esc(f"покрытие: все {len(coverage)} аспектов — материалы есть"))
     if result.get("answer"):
         groups = result.get("groups") or []
-        blocks.append(ref_links.linkify_answer(esc(result["answer"]), groups, html=True))
+        blocks.append(cite_links(
+            ref_links.linkify_answer(esc(result["answer"]), groups, html=True), groups))
     groups = result.get("groups") or []
     if groups and result.get("found", True):
         blocks.append(format_sources(groups,
@@ -1393,6 +1551,8 @@ def answer_html(result: dict) -> str:
     # имя документа в тексте ответа — ссылка на первоисточник из книги-реестра
     # (текст уже экранирован: подстановка идёт тегами <a>, а не разметкой)
     text = ref_links.linkify_answer(esc(result["answer"].strip()), groups, html=True)
+    # каждая метка [Sn] в ответе — ссылка на источник, даже если url у него нет
+    text = cite_links(text, groups)
     blocks = [text]
     if any((g.get("first") or {}).get("degraded") for g in groups):
         blocks.append(esc("⚠️ провайдер эмбеддингов недоступен: поиск шёл только по ключевым "
@@ -1455,6 +1615,17 @@ def handle(text: str, owner: bool, chat_id: int | None = None,
     if low in ("/start", "/help", "start", "помощь") or low.startswith("/start "):
         return esc(_help(owner))
     if low.startswith("/id") or low.startswith("/кто"):
+        # с аргументом-номером — фрагмент по ссылке из ответа (`[S5] /id 8652`),
+        # без аргумента — прежнее: chat_id и user_id для настройки доступа
+        rest = text.split(maxsplit=1)[1].strip() if " " in text else ""
+        parts = rest.split()
+        num_text = re.sub(r"\D", "", parts[0]) if parts else ""
+        if num_text:
+            offset = 0
+            if len(parts) > 1:
+                off = re.sub(r"\D", "", parts[1])
+                offset = max(0, int(off)) if off else 0
+            return chunk_by_id_html(int(num_text), offset)
         return esc(f"chat_id: {chat_id}\nuser_id: {user_id}")
     if low == "/project" or low.startswith(("/project ", "/проект")):
         rest = text.split(maxsplit=1)[1].strip() if " " in text else ""
@@ -1560,12 +1731,20 @@ def handle(text: str, owner: bool, chat_id: int | None = None,
         return chunk_html(chat_id, text.split(maxsplit=1)[1].strip() if " " in text else "")
     elif low.startswith("/research"):
         q = text.split(maxsplit=1)[1].strip() if " " in text else ""
+        # «ИИ-поиск» разово: /research ai <вопрос> — состояние чата не меняется
+        ai = False
+        head, _, rest = q.partition(" ")
+        if scopes.norm(head) in ("ai", "ии", "ai поиск", "ии поиск"):
+            ai, q = True, rest.strip()
         if not q:
             return esc("Напишите вопрос: /research какие результаты оценки "
                        "предусмотрены программой\n\n"
                        "Режим разбирает вопрос на аспекты, ищет по каждому и "
-                       "отвечает по разделам с указанием, чего в базе нет.")
-        return research_html(q, chat_id, allow, user_id)
+                       "отвечает по разделам с указанием, чего в базе нет.\n"
+                       "Аспекты по смыслу вопроса — /research ai <вопрос> или /ai.")
+        return research_html(q, chat_id, allow, user_id, ai=ai)
+    elif low == "/ai" or low.startswith(("/ai ", "/ии", "/ai-поиск")):
+        return ai_html(chat_id, text.split(maxsplit=1)[1].strip() if " " in text else "")
     elif low.startswith("/ask"):
         q = text[4:].strip() or text
     elif low.startswith("/"):
@@ -1576,7 +1755,8 @@ def handle(text: str, owner: bool, chat_id: int | None = None,
         if mode == "find":
             return find_html(chat_id, q, allow, user_id)
         if mode == "research" and "research" in enabled:
-            return research_html(q, chat_id, allow, user_id)
+            return research_html(q, chat_id, allow, user_id,
+                                 ai=bool(chat_state(chat_id).get("ai_research")))
     history: list[dict] = []
     if chat_id is not None and user_id is not None:
         try:

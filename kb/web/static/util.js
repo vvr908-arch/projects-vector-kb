@@ -16,6 +16,7 @@ export const state = {
   author: '',               // участник / отправитель
   authorRole: '',           // '' | 'author' (свои реплики) | 'member' (участие)
   onlyAtt: false,           // только фрагменты с вложениями
+  aiSearch: false,          // «ИИ-поиск»: аспекты исследования определяет модель по смыслу
   lang: '',                 // язык синтеза: код из /api/settings/synth ('' — ещё не загружен)
   translateQuotes: false,   // переводить цитаты источников на язык синтеза
   synthLangs: [],           // варианты для селекта: [{code, label}]
@@ -289,7 +290,13 @@ export function renderRich(text) {
       // содержат скобки (…/DCD/DAC(2010)2/en/pdf), поэтому допускаем один уровень.
       .replace(/\[([^\[\]]+)\]\(((?:[^()\s]|\([^()]*\))+)\)/g,
         '<a href="$2" target="_blank" rel="noopener">$1</a>')
-      .replace(/\[S(\d+)(?:[^\]]*)\]/g, '<span class="cite" data-src="$1">S$1</span>')
+      // метка «[S1, S2]» и «[S1–S3]» — по ссылке на КАЖДЫЙ источник: модель любит
+      // перечислять цитаты через запятую, а раньше из пачки оставалась одна метка,
+      // и остальные цитаты теряли адрес
+      .replace(/\[\s*S(\d+(?:\s*[,;\u2013\u2014-]\s*S?\d+)*)\s*\]/g, (m, list) => {
+        const nums = String(list).match(/\d+/g) || [];
+        return nums.map((n) => `<span class="cite" data-src="${n}">S${n}</span>`).join(', ');
+      })
       .replace(/\n/g, '<br>');
     return `<p>${inline}</p>`;
   }).join('');

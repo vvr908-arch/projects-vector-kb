@@ -369,6 +369,7 @@ class Handler(BaseHTTPRequestHandler):
                     (qs.get("q") or [""])[0],
                     **{key: args.get(key) for key in self._FIND_KEYS},
                     k=args["k"], plan_only=self._flag(qs.get("plan")),
+                    ai_search=self._flag(qs.get("ai")),
                     lang=(qs.get("lang") or [None])[0],
                     translate_quotes=self._flag(qs.get("tq"))))
             elif path == "/api/settings/research":
@@ -789,6 +790,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         args = self._search_args(qs)
         plan_only = self._flag(qs.get("plan"))
+        ai_search = self._flag(qs.get("ai"))
         lang = (qs.get("lang") or [None])[0]
         tq = self._flag(qs.get("tq"))
 
@@ -806,7 +808,7 @@ class Handler(BaseHTTPRequestHandler):
                     box["result"] = service.research(
                         question, **{key: args.get(key) for key in self._FIND_KEYS},
                         k=args["k"], plan_only=plan_only, lang=lang,
-                        translate_quotes=tq, emit=_emit)
+                        translate_quotes=tq, ai_search=ai_search, emit=_emit)
                 except BaseException as exc:      # noqa: BLE001 — текст уйдёт в браузер
                     box["error"] = exc
                     box["trace"] = traceback.format_exc()

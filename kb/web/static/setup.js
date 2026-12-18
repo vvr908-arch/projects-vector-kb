@@ -359,7 +359,7 @@ function drawFirstSource() {
   const items = counts.sources || 0;      // свои источники: папки, добавленные руками
   const corpora = counts.corpora || 0;    // корпуса из профиля проекта, уже в индексе
   // «источников в реестре: 0» на полной базе читалось как поломка: у проекта с профилем
-  // (префикс) 27 корпусов приходят из project.yaml, а реестр пуст. Показываем оба числа.
+  // (по профилю проекта) 27 корпусов приходят из project.yaml, а реестр пуст. Показываем оба числа.
   body.innerHTML =
     '<div class="wiz-intro">' +
     (corpora > 0
@@ -632,7 +632,7 @@ function renderResearch() {
     '</div>' +
 
     '<label class="field"><span>Аспекты <span class="hint">через запятую — подсказки ' +
-    'планировщику и основа чернового плана</span></span>' +
+    'планировщику и основа чернового плана; при ИИ-поиске не используются</span></span>' +
     `<input id="rsFacets" value="${escapeHtml((s.facets || []).join(', '))}"></label>` +
 
     '<details class="wiz-det" open><summary>Промпт плана ' +
@@ -640,6 +640,13 @@ function renderResearch() {
     `<textarea id="rsPlanPrompt" rows="10">${escapeHtml(prompts.plan || '')}</textarea>` +
     '<div class="mini">Плейсхолдер {question} обязателен: без него режим дописывает вопрос сам, ' +
     'но формулировка задания остаётся вашей.</div></details>' +
+
+    '<details class="wiz-det"><summary>Промпт ИИ-поиска ' +
+    '<span class="mini">плейсхолдеры: {question}, {max}, {INTRO}</span></summary>' +
+    `<textarea id="rsPlanAiPrompt" rows="12">${escapeHtml(prompts.plan_ai || '')}</textarea>` +
+    '<div class="mini">Работает при включённом флаге «ИИ-поиск» в режиме «Исследование»: ' +
+    'аспекты определяет модель по смыслу вопроса, поэтому список «Аспекты» выше в этом режиме ' +
+    'не используется и плейсхолдер {facets} здесь не подставляется. {question} обязателен.</div></details>' +
 
     '<details class="wiz-det"><summary>Промпт синтеза ' +
     '<span class="mini">{INTRO}, {NO_ANSWER}, {QUOTE_RULES}, {LANG_RULES}</span></summary>' +
@@ -673,7 +680,8 @@ function readResearch() {
     plan_model: val('rsPlanModel'),
     synth_model: val('rsSynthModel'),
     facets: val('rsFacets').split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean),
-    prompt: { plan: val('rsPlanPrompt'), synth: val('rsPrompt') }
+    prompt: { plan: val('rsPlanPrompt'), synth: val('rsPrompt'),
+              plan_ai: val('rsPlanAiPrompt') }
   };
 }
 
@@ -681,8 +689,8 @@ async function saveResearch() {
   if (!wiz) return;
   const payload = readResearch();
   if (!payload.facets.length) { toast('список аспектов пуст: укажите хотя бы один'); return; }
-  if (!payload.prompt.plan || !payload.prompt.synth) {
-    toast('промпт плана и промпт синтеза не могут быть пустыми');
+  if (!payload.prompt.plan || !payload.prompt.synth || !payload.prompt.plan_ai) {
+    toast('промпты плана, ИИ-поиска и синтеза не могут быть пустыми');
     return;
   }
   try {

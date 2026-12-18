@@ -223,6 +223,9 @@
   .src .t{color:var(--text);font-weight:500}
   .src a.t{color:var(--text);text-decoration:none;border-bottom:1px dotted color-mix(in srgb,var(--accent) 45%,transparent)}
   .src a.t:hover{color:var(--accent);border-bottom-style:solid}
+  /* переходы внутрь базы: кнопки «фрагмент N» в строке источника — справа, чтобы
+     не разрывать название документа; нужны там, где внешней ссылки нет (чаты) */
+  .src .src-jump{display:inline-flex;gap:3px;align-items:center;margin-left:auto;flex:0 0 auto}
   .hit-t a.hit-l{color:inherit;text-decoration:none;border-bottom:1px dotted color-mix(in srgb,var(--accent) 40%,transparent)}
   .hit-t a.hit-l:hover{color:var(--accent);border-bottom-style:solid}
   .bubble p a{color:var(--teal);text-decoration:none;border-bottom:1px dotted color-mix(in srgb,var(--teal) 45%,transparent)}
@@ -237,6 +240,10 @@
   .plan-i{display:flex;gap:6px;align-items:baseline;font-size:11.5px;line-height:1.45;padding:1px 0}
   .plan-n{font-family:var(--mono);font-size:9.5px;color:var(--muted2);min-width:12px;text-align:right}
   .plan-a{color:var(--text);font-weight:600}
+  /* бейдж «ИИ-поиск» в шапке плана: видно, что аспекты придумала модель, а не профиль */
+  .plan-ai{font-size:9px;text-transform:uppercase;letter-spacing:.04em;color:var(--teal);
+           border:1px solid color-mix(in srgb,var(--teal) 45%,transparent);border-radius:3px;
+           padding:0 3px}
   .plan-q{color:var(--muted2);font-size:11px;min-width:0;overflow-wrap:anywhere}
   .cov-row{display:flex;gap:8px;justify-content:space-between;font-size:11px;padding:1px 0}
   .cov-row .cov-m{color:var(--muted2);font-family:var(--mono);font-size:10px;white-space:nowrap}

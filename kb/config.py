@@ -539,7 +539,7 @@ def save_research_settings(payload: dict) -> dict:
     prompts = payload.get("prompt")
     if isinstance(prompts, dict) and prompts:
         block = dict(merged.get("prompt") or {})
-        for key in ("plan", "synth"):
+        for key in ("plan", "synth", "plan_ai"):
             if prompts.get(key) is None:
                 continue
             text = str(prompts[key]).strip()

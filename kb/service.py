@@ -1792,9 +1792,12 @@ def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr
              doc_id=None, section=None, under=None, author_role=None,
              model: str | None = None, max_subqueries: int | None = None,
              plan_only: bool = False, lang: str | None = None,
-             translate_quotes: bool | None = None, emit=None, docs=None) -> dict:
+             translate_quotes: bool | None = None, emit=None, docs=None,
+             ai_search: bool = False) -> dict:
     """Режим «исследование»: план → поиски по аспектам → синтез по разделам.
 
+    `ai_search` — флаг «ИИ-поиск»: аспекты определяет модель по смыслу вопроса,
+    а не список `research.facets` из профиля.
     `emit(name, payload)` получает события для SSE-потока. Фрагменты в кадре
     `hits` — уже карточки ленты (`hit_payload`), поэтому браузер рисует их тем же
     `fragsBlock`, что и обычный поиск.
@@ -1804,7 +1807,7 @@ def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr
               "project": project, "author": author, "att": has_att,
               "doc": doc_id, "section": section, "under": sorted(under or []),
               "role": author_role, "kind": "research", "plan_only": bool(plan_only),
-              "docs": sorted(docs or []),
+              "docs": sorted(docs or []), "ai": bool(ai_search),
               "mq": max_subqueries, "lang": lang or "", "tq": translate_quotes,
               "model": model or ""}
     key = "research:" + _search_key(params)
@@ -1845,7 +1848,7 @@ def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr
                            author_role=author_role, lang=lang,
                            translate_quotes=translate_quotes, model=model,
                            max_subqueries=max_subqueries, plan_only=plan_only,
-                           emit=relay, docs=docs)
+                           ai=ai_search, emit=relay, docs=docs)
     con = store.connect()
     try:
         payload_hits = [hit_payload(con, h, question) for h in raw.get("hits") or []]
@@ -1857,6 +1860,7 @@ def research(question: str, *, k: int | None = None, sources=None, chtz=None, fr
            "aspects_ok": raw.get("aspects_ok"), "aspects_total": raw.get("aspects_total"),
            "partial": bool(raw.get("partial")), "searches": raw.get("searches") or [],
            "plan_only": bool(plan_only),
+           "ai": bool(ai_search),
            "usage": raw.get("usage") or {}, "elapsed": raw.get("elapsed"),
            "model": raw.get("model"), "lang": raw.get("lang"),
            "translate_citations": raw.get("translate_citations"), "cached": False}
