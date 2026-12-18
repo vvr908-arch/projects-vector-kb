@@ -51,11 +51,72 @@ _cache: dict | None = None
 # а не термин: их не расширяем, иначе в запрос уедет мусор
 SKIP_UPPER_DIGITS = re.compile(r"^[А-ЯЁA-Z]{2,4}[._-]?\d", re.I)
 
+# Шаблонные вводные слова расшифровок из глоссариев и таблиц метаданных. Смысла термина
+# не несут, а длину запроса раздувают: «Конфигурация 1С ERP Управление предприятием 2»
+# в эмбеддинге весит как сам термин, из-за чего фрагменты-перечни версий всплывают
+# в вопросах, где речь о другом.
+_LEAD_WORDS = re.compile(
+    r"^(?:документ|конфигурация|программный\s+продукт|программное\s+обеспечение"
+    r"|прикладное\s+решение|объект\s+метаданных)\s+",
+    re.I)
+
+
+def _norm(text: str) -> str:
+    """Текст для сравнения расшифровок: регистр и пробелы не значимы."""
+    return re.sub(r"\s+", " ", (text or "").lower()).strip()
+
+
+def _covered(full: str, texts: list[str]) -> bool:
+    """Расшифровка уже есть в одном из текстов (совпадает, вложена или включает его).
+
+    Проверять надо не только исходный запрос, но и уже добавленные расшифровки:
+    «1С ERP» и «ERP» — разные ключи глоссария с одинаковым значением, и старый код
+    дописывал одну и ту же расшифровку дважды, отдавая ей двойной вес в эмбеддинге.
+    """
+    f = _norm(full)
+    if not f:
+        return True
+    for text in texts:
+        t = _norm(text)
+        if t and (f == t or f in t or t in f):
+            return True
+    return False
+
+
+def _is_refinement(abbr: str, full: str) -> bool:
+    """Расшифровка лишь продолжает сам термин: «1С ERP» → «1С ERP Управление предприятием 2».
+
+    Такая запись не переводит сокращение, а дописывает к названию продукта уточнение.
+    Смысла в эмбеддинге она не добавляет, зато удваивает вес названия продукта — и
+    фрагменты-перечни версий («1С:ERP Управление предприятием 2 (2.5.22.72)») всплывают
+    в вопросах о чём угодно. Замер: вопрос о трудозатратах технолога, подзапрос
+    «норматив времени заполнение ресурсная спецификация 1С ERP» — косинус такого
+    фрагмента 0.4882, с дописанной расшифровкой 0.5528 и первое место в выдаче.
+    """
+    a, f = _norm(abbr), _norm(full)
+    if not a or not f:
+        return False
+    if f.startswith(a):
+        return True
+    return f.startswith("1с " + a) or f.startswith("1c " + a)
+
+
 
 def _clean_full(value: str) -> str:
-    """Расшифровка для запроса: без вводного «Документ» и кавычек, одной строкой."""
-    text = re.sub(r"^документ\s+", "", (value or "").strip(), flags=re.IGNORECASE)
-    text = text.strip().strip("«»\"'").strip()
+    """Расшифровка для запроса: без шаблонных вводных и кавычек, одной строкой.
+
+    Вводные «Конфигурация», «Программный продукт», «Документ» — это шаблон из таблиц
+    метаданных и глоссариев ЧТЗ, а не смысл термина: в эмбеддинге они только размывают
+    запрос. Без их снятия «1С ERP» разворачивался в «Конфигурация 1С ERP Управление
+    предприятием 2», и фрагмент-перечень версий («1С:ERP Управление предприятием 2
+    (2.5.22.72)») получал косинус 0.5586 к вопросу о трудозатратах — выше порога.
+    """
+    text = (value or "").strip().strip("«»\"'").strip()
+    while True:                                  # вводных может быть несколько подряд
+        stripped = _LEAD_WORDS.sub("", text).strip()
+        if stripped == text:
+            break
+        text = stripped
     return re.sub(r"\s+", " ", text)
 
 
@@ -100,12 +161,14 @@ def expand(query: str, *, limit: int = 3) -> str:
         return q
     low = q.lower()
     extras: list[str] = []
+    seen: list[str] = [low]           # исходный запрос + уже добавленные расшифровки
     for term, full in SYNONYMS.items():
         if len(extras) >= limit:
             break
-        if full.lower() in low or not _word_re(term).search(q):
+        if not _word_re(term).search(q) or _covered(full, seen):
             continue
         extras.append(full)
+        seen.append(full)
     for abbr, full in glossary().items():
         if len(extras) >= limit:
             break
@@ -114,9 +177,12 @@ def expand(query: str, *, limit: int = 3) -> str:
             continue
         if SKIP_UPPER_DIGITS.match(q[m.start():m.start() + 6]):
             continue
-        if full.lower() in low:            # расшифровка уже есть — не дублируем
+        if _is_refinement(abbr, full):     # «1С ERP» → «1С ERP Управление…» — только вес, не смысл
+            continue
+        if _covered(full, seen):      # расшифровка уже есть — не дублируем (в т.ч. «1С ERP»/«ERP»)
             continue
         extras.append(full)
+        seen.append(full)
     return q + (" " + " ".join(extras) if extras else "")
 
 
