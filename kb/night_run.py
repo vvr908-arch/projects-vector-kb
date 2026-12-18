@@ -183,7 +183,7 @@ def has_source(name: str) -> bool:
 def corp_host(name: str) -> str | None:
     """Хост источника, который должен резолвиться, чтобы шаг имел смысл.
 
-    Нужен для корп-ресурсов за VPN: `confluence.1cbit.ru` internal-only, у него нет
+    Нужен для корп-ресурсов за VPN: `confluence.example.ru` internal-only, у него нет
     публичной A-записи, поэтому без поднятого туннеля шаг падает не «по коду», а на
     резолве имени — с `getaddrinfo failed` и трейсбеком на 30 строк в оповещении.
     """

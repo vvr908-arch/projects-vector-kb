@@ -110,7 +110,7 @@ def _manifest_dates(start: Path) -> dict[str, str]:
                 tag = str(it.get("tag") or "").strip()
                 src = str(it.get("file") or it.get("source") or it.get("title") or "")
                 # дату берём только из ИМЕНИ записи: в путях встречается каталог
-                # проекта (`qa_15-10-26`) и он подсунул бы 15.10 файлам от 16.10
+                # проекта (`qa_дд-мм-гг`) и он подсунул бы 15.10 файлам от 16.10
                 date = _date_from_text(Path(src.replace("\\", "/")).name)
                 if tag and date:
                     out.setdefault(_norm_tag(tag), date)
@@ -120,7 +120,7 @@ def _manifest_dates(start: Path) -> dict[str, str]:
 
 
 def _date_from_path(path: Path) -> str | None:
-    """Дата из каталогов пути: `qa_15-10-26`, `04_Встреча_16.10` (снизу вверх)."""
+    """Дата из каталогов пути: `qa_дд-мм-гг`, `04_Встреча_16.10` (снизу вверх)."""
     for part in reversed(path.parts[:-1]):
         for m in _DATE_DIR_RE.finditer(part):
             day, month, year = int(m.group(1)), int(m.group(2)), m.group(3)

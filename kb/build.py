@@ -531,7 +531,7 @@ def _build_locked(verbose: bool = True) -> dict:
             enriched = _enrich(source, meta, text)
             # text передаём обязательно: правило use_fr_refs («узнавать проект по кодам ФР
             # из справочника») работает только по телу фрагмента. Без него метка ставилась
-            # лишь по имени файла/теме, и документы без «метка проекта» в названии уходили в «не определено».
+            # лишь по имени файла/теме, и документы без метки проекта в названии уходили в «не определено».
             project = projects.project_for(
                 {**meta, "source": source, "doc_id": doc_id, "doc_title": doc_title,
                  "text": text}, source)
